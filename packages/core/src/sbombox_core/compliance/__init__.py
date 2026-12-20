@@ -51,6 +51,7 @@ PROFILE_ALIASES: dict[str, str] = {
     "cra": "cra-readiness",
     "fsct": "fsct-v3",
     "openchain": "openchain-telco",
+    "fda": "fda-2025",
 }
 
 
@@ -62,8 +63,15 @@ def resolve_profile(profile: str) -> str:
 def check_compliance(
     sbom: Sbom,
     profile: str = "ntia-2021",
+    *,
+    detached_signature: bool = False,
+    vex_recorded: bool = False,
 ) -> ComplianceResult:
     """Check *sbom* against the named compliance *profile*.
+
+    ``detached_signature`` marks the SBOM as covered by a verified detached
+    signature (for example a Sigstore bundle), which the signature element
+    accepts even though the file itself carries none.
 
     Args:
         sbom: The parsed SBOM to check.
@@ -78,6 +86,13 @@ def check_compliance(
 
     requirements: list[RequirementResult] = []
     for req in profile_data.get("requirements", []):
+        if detached_signature:
+            # A verified detached signature (e.g. a Sigstore bundle checked at upload)
+            # is not visible in the file; tell the signature check about it.
+            req = {**req, "_detached_signature": True}
+        if vex_recorded:
+            # VEX decisions kept alongside the SBOM (not embedded in it).
+            req = {**req, "_vex_recorded": True}
         result = _evaluate_requirement(sbom, req)
         requirements.append(result)
 
@@ -88,7 +103,7 @@ def check_compliance(
     optional_score = _calc_score(optional_reqs)
     overall = round(required_score * 0.8 + optional_score * 0.2, 2)
 
-    status = _derive_status(required_score, optional_score)
+    status = _derive_status(required_score, optional_score, required_reqs)
     recommendations = _build_recommendations(requirements)
 
     from sbombox_core import __version__
@@ -135,8 +150,10 @@ def load_profile(profile: str) -> dict[str, Any]:
             data = yaml.load(fh) or {}
         return data
 
-    # Built-in fallback profiles
-    return _BUILTIN_PROFILES.get(profile, _BUILTIN_PROFILES.get("ntia-2021", {}))
+    if profile in _BUILTIN_PROFILES:
+        return _BUILTIN_PROFILES[profile]
+    available = ", ".join(sorted(set(list_profiles()) | set(_BUILTIN_PROFILES)))
+    raise ValueError(f"Unknown compliance profile '{profile}'. Available profiles: {available}")
 
 
 # --------------------------------------------------------- internals
@@ -173,9 +190,14 @@ def _calc_score(requirements: list[RequirementResult]) -> float:
     return round(((passing + partial * 0.5) / len(requirements)) * 10, 2)
 
 
-def _derive_status(required_score: float, optional_score: float) -> str:
-    """Derive an overall compliance status from scores."""
-    if required_score >= 9.0:
+def _derive_status(
+    required_score: float,
+    optional_score: float,
+    required_requirements: list[RequirementResult] | None = None,
+) -> str:
+    """Derive status without letting optional points hide mandatory failures."""
+    mandatory_pass = all(req.status == "pass" for req in (required_requirements or []))
+    if required_score >= 9.0 and mandatory_pass:
         return "conforms"
     if required_score >= 7.0:
         return "minor_gaps"
@@ -418,11 +440,12 @@ def _check_sbom_author(sbom: Sbom, req: dict[str, Any]) -> RequirementResult:
 
 def _check_sbom_signature(sbom: Sbom, req: dict[str, Any]) -> RequirementResult:
     """The SBOM carries an embedded signature (CycloneDX ``signature``)."""
-    signed = bool(_raw(sbom).get("signature")) if sbom.format.value == "cyclonedx" else False
+    embedded = bool(_raw(sbom).get("signature")) if sbom.format.value == "cyclonedx" else False
+    detached = bool(req.get("_detached_signature"))
     return _doc_result(
         req,
-        signed,
-        "SBOM carries an embedded signature.",
+        embedded or detached,
+        "SBOM carries an embedded signature." if embedded else "A detached signature was verified for this SBOM.",
         "No embedded signature. A detached signature or attestation also meets this element "
         "but is not visible in the file.",
         "Sign the SBOM: an embedded CycloneDX signature, or a detached signature or attestation "
@@ -615,6 +638,59 @@ def _check_dependency_coverage(sbom: Sbom, req: dict[str, Any]) -> RequirementRe
 
 
 #: Registry of check functions by name.
+#: Component properties accepted as "level of support" and "end of support".
+SUPPORT_LEVEL_KEYS = ("sbombox:support_level", "support_level", "level_of_support", "cdx:support:level")
+END_OF_SUPPORT_KEYS = ("sbombox:end_of_support", "end_of_support", "end-of-support", "eol", "cdx:support:end")
+
+
+def _coverage(sbom: Sbom, req: dict[str, Any], keys: tuple[str, ...], what: str, hint: str) -> RequirementResult:
+    total = len(sbom.components)
+    passing = sum(1 for c in sbom.components if any((c.properties or {}).get(k) for k in keys))
+    return RequirementResult(
+        id=req.get("id", ""),
+        title=req.get("title", ""),
+        section_ref=req.get("section_ref"),
+        level=req.get("level", "required"),
+        status="pass" if total and passing == total else ("partial" if passing > 0 else "fail"),
+        affected=passing,
+        total=total,
+        message=f"{passing}/{total} components declare {what}.",
+        fix_hint=hint if passing < total else None,
+    )
+
+
+def _check_support_level(sbom: Sbom, req: dict[str, Any]) -> RequirementResult:
+    """Each component states its level of support (FDA 2025)."""
+    return _coverage(
+        sbom, req, SUPPORT_LEVEL_KEYS, "a level of support",
+        "Add a property per component, e.g. sbombox:support_level = actively-maintained | "
+        "no-longer-maintained | abandoned | unknown.",
+    )
+
+
+def _check_end_of_support(sbom: Sbom, req: dict[str, Any]) -> RequirementResult:
+    """Each component states its end-of-support date (FDA 2025)."""
+    return _coverage(
+        sbom, req, END_OF_SUPPORT_KEYS, "an end-of-support date",
+        "Add a property per component, e.g. sbombox:end_of_support = 2029-12-31 (or 'unknown').",
+    )
+
+
+def _check_vulnerability_assessment(sbom: Sbom, req: dict[str, Any]) -> RequirementResult:
+    """Known vulnerabilities in the components have been assessed (VEX or embedded analysis)."""
+    analysed = any(getattr(v, "analysis", None) for v in sbom.vulnerabilities)
+    recorded = bool(req.get("_vex_recorded"))
+    return _doc_result(
+        req,
+        analysed or recorded,
+        "Known vulnerabilities are assessed (VEX recorded for this release)." if recorded
+        else "The SBOM carries vulnerability analysis.",
+        "No vulnerability assessment found for this SBOM.",
+        "Record a VEX statement for each known vulnerability (affected, not affected with a "
+        "justification, fixed or under investigation) and keep it with the release.",
+    )
+
+
 _CHECK_FUNCTIONS: dict[str, Callable[[Sbom, dict[str, Any]], RequirementResult]] = {
     "name_present": _check_name_present,
     "version_present": _check_version_present,
@@ -637,6 +713,9 @@ _CHECK_FUNCTIONS: dict[str, Callable[[Sbom, dict[str, Any]], RequirementResult]]
     "identifier_present": _check_identifier_present,
     "hash_algorithm": _check_hash_algorithm,
     "dependency_coverage": _check_dependency_coverage,
+    "support_level": _check_support_level,
+    "end_of_support": _check_end_of_support,
+    "vulnerability_assessment": _check_vulnerability_assessment,
 }
 
 

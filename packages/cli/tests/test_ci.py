@@ -24,8 +24,6 @@ def clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for var in _CI_VARS:
         monkeypatch.delenv(var, raising=False)
     monkeypatch.chdir(tmp_path)
-    # No saved login from the developer's machine.
-    monkeypatch.setattr("sbombox_cli.auth.load_token", lambda: None)
 
 
 def _github_env(monkeypatch: pytest.MonkeyPatch, **extra: str) -> None:
@@ -127,7 +125,11 @@ class TestPush:
             ci_auth, "exchange_ci_token",
             lambda api_url, project, user_agent="": {
                 "access_token": "short-lived",
-                "provenance": {"project_id": "uuid-1", "repository": "acme/api", "provider": "github"},
+                "provenance": {
+                    "project_id": "018f2f7c-7d6a-7c9e-9a7a-4f2e3f6b9a01",
+                    "repository": "acme/api",
+                    "provider": "github",
+                },
             },
         )
         calls: dict[str, Any] = {}
@@ -140,7 +142,7 @@ class TestPush:
         result = CliRunner().invoke(app, ["push", str(sbom), "--project", "acme/api", "--json"])
         assert result.exit_code == 0, result.output
         assert json.loads(result.stdout.strip().splitlines()[-1])["provenance_level"] == "P2"
-        assert calls["project_id"] == "uuid-1"  # slug resolved to the UUID by the exchange
+        assert calls["project_id"] == "018f2f7c-7d6a-7c9e-9a7a-4f2e3f6b9a01"  # resolved by the exchange
         assert calls["token"] == "short-lived"
         assert calls["branch"] == "feature/x"
         assert calls["ci"]["commit"] == "0123abc"
@@ -167,3 +169,60 @@ def test_short_compliance_alias_resolves_to_current_ruleset(tmp_path: Path) -> N
     result = CliRunner().invoke(app, ["compliance", str(sbom), "--profile", "cisa", "--format", "json"])
     assert result.exit_code == 0, result.output
     assert "CISA SBOM Minimum Elements" in result.output
+
+
+class TestApiClientAuthentication:
+    def test_expired_access_token_refreshes_once_and_rotates(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from sbombox_cli.api_client import ApiClient
+        from sbombox_cli.config import CliConfig
+
+        client = ApiClient(CliConfig(api_url="https://api.example", token="expired", token_source="login"))
+        responses = iter([
+            httpx.Response(401, json={"detail": "expired"}, request=httpx.Request("GET", "https://api.example/v1/me/")),
+            httpx.Response(200, json={"email": "user@example.com"}, request=httpx.Request("GET", "https://api.example/v1/me/")),
+        ])
+        monkeypatch.setattr(client._client, "request", lambda *args, **kwargs: next(responses))
+        monkeypatch.setattr("sbombox_cli.auth.load_refresh_token", lambda api_url: "old-refresh")
+        stored: dict[str, str] = {}
+        monkeypatch.setattr("sbombox_cli.auth.store_token", lambda api_url, token: stored.update(access=token))
+        monkeypatch.setattr("sbombox_cli.auth.store_refresh_token",
+                            lambda api_url, token: stored.update(refresh=token))
+
+        def refresh(url: str, **kwargs: Any) -> httpx.Response:
+            assert kwargs["json"]["refresh_token"] == "old-refresh"
+            return httpx.Response(200, json={
+                "access_token": "fresh-access", "refresh_token": "fresh-refresh"
+            }, request=httpx.Request("POST", url))
+
+        monkeypatch.setattr(httpx, "post", refresh)
+        assert client.whoami()["email"] == "user@example.com"
+        assert stored == {"access": "fresh-access", "refresh": "fresh-refresh"}
+        assert client._auth.token == "fresh-access"
+        client.close()
+
+    def test_project_slug_resolution(self) -> None:
+        from sbombox_cli.api_client import ApiClient, ApiError
+
+        client = ApiClient.__new__(ApiClient)
+        client.list_projects = lambda limit=100: [
+            {"id": "1", "slug": "api", "organization": "acme"},
+            {"id": "2", "slug": "api", "organization": "other"},
+        ]
+        assert client.resolve_project("acme/api") == "1"
+        with pytest.raises(ApiError, match="ambiguous"):
+            client.resolve_project("api")
+
+    def test_logout_revokes_access_and_refresh_tokens(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from sbombox_cli.config import CliConfig
+
+        revoked: list[str] = []
+        cleared: list[bool] = []
+        monkeypatch.setattr("sbombox_cli.config.load_config", lambda: CliConfig(api_url="https://api.example"))
+        monkeypatch.setattr("sbombox_cli.auth.load_token", lambda api_url: "access")
+        monkeypatch.setattr("sbombox_cli.auth.load_refresh_token", lambda api_url: "refresh")
+        monkeypatch.setattr("sbombox_cli.auth.revoke_token", lambda api_url, token: revoked.append(token))
+        monkeypatch.setattr("sbombox_cli.auth.clear_token", lambda api_url: cleared.append(True))
+        result = CliRunner().invoke(app, ["logout"])
+        assert result.exit_code == 0
+        assert revoked == ["access", "refresh"]
+        assert cleared == [True]

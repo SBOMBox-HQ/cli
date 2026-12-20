@@ -71,6 +71,14 @@ def to_cyclonedx_json(sbom: Sbom, version: str = "1.6") -> dict[str, Any]:
             meta["timestamp"] = sbom.metadata.timestamp.isoformat()
         if sbom.metadata.component:
             meta["component"] = _component_to_cdx(sbom.metadata.component)
+        if sbom.metadata.authors:
+            meta["authors"] = [
+                {k: v for k, v in (("name", a.name), ("email", a.email)) if v} for a in sbom.metadata.authors
+            ]
+        if sbom.metadata.supplier and sbom.metadata.supplier.name:
+            meta["supplier"] = _org_entity(sbom.metadata.supplier)
+        if sbom.metadata.manufacture and sbom.metadata.manufacture.name:
+            meta["manufacturer" if version >= "1.6" else "manufacture"] = _org_entity(sbom.metadata.manufacture)
         if sbom.metadata.tools:
             meta["tools"] = [
                 {"name": t.name, "version": t.version} if t.version else {"name": t.name}
@@ -116,9 +124,33 @@ def to_spdx_json(sbom: Sbom) -> dict[str, Any]:
         "relationships": [],
     }
 
-    for component in sbom.components:
+    root = sbom.metadata.component if sbom.metadata else None
+    seen: set[str] = set()
+
+    def add(component: Any, parent: Any | None) -> None:
         pkg = _component_to_spdx(component)
-        doc["packages"].append(pkg)
+        if pkg["SPDXID"] not in seen:
+            seen.add(pkg["SPDXID"])
+            doc["packages"].append(pkg)
+        if parent is not None:
+            doc["relationships"].append({
+                "spdxElementId": _spdx_ref(parent.bom_ref or parent.name),
+                "relationshipType": "CONTAINS",
+                "relatedSpdxElement": pkg["SPDXID"],
+            })
+        for child in getattr(component, "components", None) or []:
+            add(child, component)
+
+    if root is not None:
+        add(root, None)
+        doc["documentDescribes"] = [_spdx_ref(root.bom_ref or root.name)]
+        doc["relationships"].append({
+            "spdxElementId": "SPDXRef-DOCUMENT",
+            "relationshipType": "DESCRIBES",
+            "relatedSpdxElement": _spdx_ref(root.bom_ref or root.name),
+        })
+    for component in sbom.components:
+        add(component, root if (root is not None and getattr(root, "components", None) == []) else None)
 
     # Relationships from dependency graph
     for dep in sbom.dependencies:
@@ -175,7 +207,18 @@ def _component_to_cdx(component: Any) -> dict[str, Any]:
         obj["scope"] = component.scope
     if component.group:
         obj["group"] = component.group
+    if getattr(component, "properties", None):
+        obj["properties"] = [{"name": k, "value": v} for k, v in sorted(component.properties.items())]
+    if getattr(component, "components", None):
+        obj["components"] = [_component_to_cdx(c) for c in component.components]
     return obj
+
+
+def _org_entity(supplier: Any) -> dict[str, Any]:
+    entity: dict[str, Any] = {"name": supplier.name}
+    if supplier.url:
+        entity["url"] = list(supplier.url)
+    return entity
 
 
 def _component_to_spdx(component: Any) -> dict[str, Any]:

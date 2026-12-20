@@ -30,7 +30,13 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from sbombox_core.generate import GENERATOR_ENV, GenerationResult, _cyclonedx_version, _is_available
+from sbombox_core.generate import (
+    GENERATOR_ENV,
+    GenerationResult,
+    _cyclonedx_version,
+    _is_available,
+    _resolve_command,
+)
 from sbombox_core.model.common import Hash
 from sbombox_core.model.component import Component, ComponentType
 
@@ -45,6 +51,16 @@ IMAGE_GENERATORS: tuple[str, ...] = ("buildx-attestation", "syft")
 DEFAULT_PLATFORM = "linux/amd64"
 
 _DIGEST = re.compile(r"^Digest:\s+(sha256:[0-9a-f]{64})\s*$", re.MULTILINE)
+
+
+def _run(argv: list[str], **kwargs: Any) -> Any:
+    """``subprocess.run`` with the tool resolved from absolute ``PATH`` entries only (never the cwd)."""
+    exe = _resolve_command(argv[0])
+    if exe is None:
+        raise FileNotFoundError(f"{argv[0]} is not installed")
+    if os.name == "nt":
+        return subprocess.run([exe, *argv[1:]], **kwargs)
+    return subprocess.run(argv, executable=exe, **kwargs)
 
 
 def plan_image_generators() -> list[str]:
@@ -106,7 +122,7 @@ def _from_attestation(ref: str, platform: str | None) -> Sbom | None:
     if not _is_available("docker"):
         return None
     try:
-        proc = subprocess.run(
+        proc = _run(
             ["docker", "buildx", "imagetools", "inspect", ref, "--format", "{{ json .SBOM }}"],
             capture_output=True,
             check=True,
@@ -165,7 +181,7 @@ def _from_syft(ref: str, fmt: str, platform: str | None) -> Sbom:
         env = {**os.environ}
         env.setdefault("SYFT_FILE_METADATA_SELECTION", "none")
         try:
-            subprocess.run(args, capture_output=True, check=True, timeout=900, env=env)
+            _run(args, capture_output=True, check=True, timeout=900, env=env)
         except subprocess.CalledProcessError as exc:
             stderr = (exc.stderr or b"").decode(errors="replace").strip()
             raise RuntimeError(f"syft could not read {ref}: {_explain(stderr) or exc}") from exc
@@ -202,7 +218,7 @@ def _digest(ref: str) -> str | None:
     if not _is_available("docker"):
         return None
     try:
-        proc = subprocess.run(
+        proc = _run(
             ["docker", "buildx", "imagetools", "inspect", ref], capture_output=True, check=True, timeout=120
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):

@@ -155,8 +155,14 @@ def vex_to_cyclonedx(
             analysis["lastUpdated"] = stmt.timestamp.isoformat()
 
         vuln: dict[str, Any] = {"id": stmt.vulnerability_id, "analysis": analysis}
-        if bom_ref:
-            vuln["affects"] = [{"ref": bom_ref}]
+        products = stmt.products or ([bom_ref] if bom_ref else [])
+        if products:
+            vuln["affects"] = [{"ref": product} for product in products]
+        if stmt.expires_at:
+            vuln["properties"] = [{
+                "name": "sbombox:vex:expires_at",
+                "value": stmt.expires_at.isoformat(),
+            }]
         vulnerabilities.append(vuln)
 
     return {
@@ -171,52 +177,15 @@ def vex_to_cyclonedx(
     }
 
 
-def vex_to_csaf(statements: list[VexStatement]) -> dict[str, Any]:
-    """Convert VEX statements to CSAF 2.0 format.
+def vex_to_csaf(statements: list[VexStatement], **kwargs: Any) -> dict[str, Any]:
+    """Convert VEX statements to a CSAF 2.0 ``csaf_vex`` document.
 
-    Args:
-        statements: List of VEX statements.
-
-    Returns:
-        A CSAF 2.0-shaped dict.
+    Thin wrapper over :func:`sbombox_core.csaf.vex_to_csaf`; pass ``product``,
+    ``publisher``, ``tracking_id`` and ``title`` to describe the product.
     """
-    vulnerabilities: list[dict[str, Any]] = []
-    for stmt in statements:
-        vuln: dict[str, Any] = {
-            "cve": stmt.vulnerability_id,
-            "flags": [],
-            "product_status": {},
-        }
-        if stmt.status == VexStatus.NOT_AFFECTED:
-            vuln["product_status"]["known_not_affected"] = ["PRODUCT_ID"]
-        elif stmt.status == VexStatus.AFFECTED:
-            vuln["product_status"]["known_affected"] = ["PRODUCT_ID"]
-        elif stmt.status == VexStatus.FIXED:
-            vuln["product_status"]["fixed"] = ["PRODUCT_ID"]
-        elif stmt.status == VexStatus.UNDER_INVESTIGATION:
-            vuln["product_status"]["under_investigation"] = ["PRODUCT_ID"]
+    from sbombox_core.csaf import vex_to_csaf as _build
 
-        if stmt.justification:
-            vuln["flags"].append({"label": stmt.justification})
-
-        vulnerabilities.append(vuln)
-
-    return {
-        "document": {
-            "category": "csaf_vex",
-            "csaf_version": "2.0",
-            "title": "SBOMBox VEX Document",
-            "tracking": {
-                "current_release_date": datetime.now(UTC).isoformat(),
-                "id": "SBOMBOX-VEX-001",
-                "initial_release_date": datetime.now(UTC).isoformat(),
-                "revision_history": [{"date": datetime.now(UTC).isoformat(), "number": "1", "summary": "Initial"}],
-                "status": "final",
-                "version": "1",
-            },
-        },
-        "vulnerabilities": vulnerabilities,
-    }
+    return _build(statements, **kwargs)
 
 
 # --------------------------------------------------------- read
@@ -269,6 +238,15 @@ def _cdx_statement(vuln: dict[str, Any], status: VexStatus) -> VexStatement:
     if _norm(analysis.get("state")) == "false_positive" and not justification:
         # A false positive means the scanner matched the wrong component.
         justification = "component_not_present"
+    properties = vuln.get("properties") or []
+    expires_at = next(
+        (
+            prop.get("value")
+            for prop in properties
+            if isinstance(prop, dict) and prop.get("name") == "sbombox:vex:expires_at"
+        ),
+        None,
+    )
     return VexStatement(
         vulnerability_id=str(vuln.get("id") or "").strip(),
         status=status,
@@ -276,6 +254,12 @@ def _cdx_statement(vuln: dict[str, Any], status: VexStatus) -> VexStatement:
         response=analysis.get("response") or [],
         details=analysis.get("detail") or None,
         timestamp=analysis.get("lastUpdated") or None,
+        expires_at=expires_at,
+        products=[
+            str(affect.get("ref") or "").strip()
+            for affect in (vuln.get("affects") or [])
+            if isinstance(affect, dict) and str(affect.get("ref") or "").strip()
+        ],
     )
 
 
@@ -351,6 +335,7 @@ def parse_openvex(data: dict[str, Any]) -> list[VexStatement]:
                 justification=item.get("justification") or None,
                 details=details or None,
                 timestamp=item.get("timestamp") or data.get("timestamp") or None,
+                expires_at=item.get("expires_at") or item.get("expires") or None,
                 products=item.get("products") or [],
             )
         except ValidationError:

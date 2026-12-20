@@ -8,7 +8,8 @@ tokens, or anything from an SBOM.
 
 The first time the CLI runs in an interactive terminal it asks once whether to
 share this, and remembers the answer. It never asks when not in a terminal
-(CI, pipes), so scripts cannot hang. Turn it off with any of:
+(CI, pipes), so scripts cannot hang. In CI it prints one line on stderr each
+run saying usage data is sent and how to stop it. Turn it off with any of:
 
 * answering "n" to that question, or ``sbombox config --telemetry off`` later
   (for this user, on this machine; ``--telemetry status`` shows the setting);
@@ -20,8 +21,8 @@ It never slows a command noticeably or breaks one. Events are queued in
 ``~/.sbombox/telemetry-queue.jsonl`` and sent in one batch at most once an
 hour (at once on a fresh machine, such as a CI runner), with a short timeout.
 If the API cannot be reached, sending pauses for a day and the queue is capped.
-Events go to the configured API (``SBOMBOX_API_URL`` / ``api_url``), so a
-self-hosted install keeps them in-house.
+Events go to the configured API (``SBOMBOX_API_URL``, or ``api_url`` in
+``~/.sbombox/config.yml``), so a self-hosted install keeps them in-house.
 """
 
 from __future__ import annotations
@@ -82,7 +83,7 @@ def read_state() -> Dict[str, Any]:
 
 def write_state(state: Dict[str, Any]) -> None:
     try:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
         _state_path().write_text(json.dumps(state))
     except OSError:
         pass
@@ -146,6 +147,24 @@ def ask_once(command: Optional[str], repo_config: Optional[Dict[str, Any]] = Non
         return
 
 
+CI_NOTICE = (
+    "sbombox: sending anonymous usage data (command, exit code, duration, CLI version, OS, CI provider). "
+    "Set SBOMBOX_NO_TELEMETRY=1 to turn it off. Details: https://sbombox.com/privacy#tools"
+)
+
+
+def notice_in_ci(command: Optional[str], repo_config: Optional[Dict[str, Any]] = None, flag: bool = False) -> None:
+    """In CI, where nobody is asked, say on stderr that usage data is sent and how to stop it."""
+    try:
+        if not command or command in _SILENT_COMMANDS or not ci_provider():
+            return
+        if disabled_reason(repo_config, flag):
+            return
+        sys.stderr.write(CI_NOTICE + "\n")
+    except Exception:  # noqa: BLE001 - never break a command over this
+        return
+
+
 def ci_provider() -> str:
     """The CI system running this command, from its environment; empty on a workstation."""
     env = os.environ
@@ -201,7 +220,7 @@ def _read_queue() -> List[Dict[str, Any]]:
 
 def _write_queue(events: List[Dict[str, Any]]) -> None:
     try:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
         _queue_path().write_text("".join(json.dumps(e) + "\n" for e in events[-_MAX_QUEUE:]))
     except OSError:
         pass

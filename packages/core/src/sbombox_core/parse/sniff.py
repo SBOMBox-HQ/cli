@@ -48,7 +48,14 @@ _BARE_VERSION = re.compile(r"^v?(\d+\.\d+(?:\.\d+)?)$")
 _CDX_NAMESPACE = re.compile(r"cyclonedx\.org/schema/bom/(\d+\.\d+(?:\.\d+)?)")
 #: SPDX 3.x JSON-LD context URL, e.g. ``https://spdx.org/rdf/3.0.1/spdx-context.jsonld``.
 _SPDX3_CONTEXT = re.compile(r"spdx\.org/rdf/(\d+\.\d+(?:\.\d+)?)")
-_TAG_VALUE_HEADER = re.compile(r"^\s*(?:SPDXVersion|spdxVersion|SPDXID)\s*:", re.MULTILINE)
+_TAG_VALUE_HEADER = re.compile(r"^[ \t]*(?:SPDXVersion|spdxVersion|SPDXID)[ \t]*:", re.MULTILINE)
+#: ``SPDXVersion:`` on any line. ``[ \t]`` rather than ``\s``, which also matches
+#: newlines and made the search quadratic on a document of blank lines.
+_TAG_VALUE_VERSION = re.compile(r"^[ \t]*SPDXVersion[ \t]*:[ \t]*(\S[^\n]*)$", re.MULTILINE | re.IGNORECASE)
+#: First ``X.Y[.Z]``; the look-behind stops a retry from every digit of a long run.
+_ANY_VERSION = re.compile(r"(?<!\d)(\d+\.\d+(?:\.\d+)?)")
+#: Longest version text examined. Real ones are a few characters, or a schema URL.
+_MAX_VERSION_TEXT = 256
 #: How many leading characters are enough to spot the container and root element.
 _HEADER_CHARS = 16384
 
@@ -77,7 +84,7 @@ def normalize_spec_version(raw: object) -> str:
         return ""
     if isinstance(raw, (int, float)):
         return str(raw)
-    text = str(raw).strip()
+    text = str(raw).strip()[:_MAX_VERSION_TEXT].strip()
     if not text:
         return ""
 
@@ -93,7 +100,7 @@ def normalize_spec_version(raw: object) -> str:
     if match:
         return match.group(1)
 
-    digits = re.search(r"(\d+\.\d+(?:\.\d+)?)", text)
+    digits = _ANY_VERSION.search(text)
     return digits.group(1) if digits else text
 
 
@@ -256,7 +263,7 @@ def _spdx3_version_from_elements(elements: object) -> str | None:
 
 
 def _detect_from_tag_value(text: str) -> tuple[SbomFormat, str]:
-    match = re.search(r"^\s*SPDXVersion\s*:\s*(.+)$", text, re.MULTILINE | re.IGNORECASE)
+    match = _TAG_VALUE_VERSION.search(text)
     if match:
         return SbomFormat.SPDX, normalize_spec_version(match.group(1))
     return SbomFormat.SPDX, ""

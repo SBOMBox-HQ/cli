@@ -73,6 +73,10 @@ class VexStatement(BaseModel):
         validation_alias=AliasChoices("details", "action_statement", "impact_statement"),
     )
     timestamp: datetime | None = None
+    expires_at: datetime | None = Field(
+        default=None,
+        validation_alias=AliasChoices("expires_at", "expires", "expiresAt"),
+    )
     products: list[str] = Field(default_factory=list)
 
     @field_validator("status", mode="before")
@@ -131,7 +135,7 @@ class VexStatement(BaseModel):
                     coerced.append(ref.strip())
         return [entry for entry in coerced if entry]
 
-    @field_validator("timestamp", mode="before")
+    @field_validator("timestamp", "expires_at", mode="before")
     @classmethod
     def _parse_timestamp(cls, value: object) -> object:
         if value in (None, ""):

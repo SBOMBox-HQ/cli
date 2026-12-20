@@ -46,12 +46,16 @@ def main(
     # command finishes so it never interleaves with command output.
     import atexit
 
-    from sbombox_cli.config import load_config
+    from sbombox_cli.config import ConfigError, load_config
     from sbombox_cli.update_check import check_for_updates
 
     try:
         config = load_config()
         api_url = config.api_url
+    except ConfigError as exc:
+        # An unsafe SBOMBOX_API_URL or user api_url (not https, credentials in it) stops every command.
+        typer.echo(f"sbombox: {exc}", err=True)
+        raise typer.Exit(code=2) from exc
     except Exception:  # noqa: BLE001 - a broken config is reported by the command itself
         return
 
@@ -60,6 +64,7 @@ def main(
     _INVOKED.update(command=ctx.invoked_subcommand, no_telemetry=no_telemetry, api_url=api_url,
                     repo_config=dict(config._raw))
     telemetry.ask_once(ctx.invoked_subcommand, _INVOKED["repo_config"], no_telemetry)
+    telemetry.notice_in_ci(ctx.invoked_subcommand, _INVOKED["repo_config"], no_telemetry)
     global _UPDATE_CHECK_REGISTERED
     if not _UPDATE_CHECK_REGISTERED:
         _UPDATE_CHECK_REGISTERED = True
@@ -101,8 +106,14 @@ app.command("list", rich_help_panel=ASSESS, help="List the components in an SBOM
 app.command("fix", rich_help_panel=ASSESS, help="Repair common SBOM defects automatically.")(fix)
 app.command("share", rich_help_panel=ASSESS, help="Write a report with aggregate scores only, safe to share.")(share)
 
-app.command("push", rich_help_panel=PUBLISH, help="Upload an SBOM to SBOMBox.")(push)
+app.command("push", rich_help_panel=PUBLISH, help="Upload an SBOM to SBOMBox (with its signature, if present).")(push)
+from sbombox_cli.commands.sign import sign as sign_cmd, verify as verify_cmd
+app.command("sign", rich_help_panel=PUBLISH, help="Sign an SBOM keylessly with Sigstore.")(sign_cmd)
+app.command("verify", rich_help_panel=PUBLISH, help="Verify an SBOM's Sigstore signature and show who signed it.")(verify_cmd)
 app.command("status", rich_help_panel=PUBLISH, help="Show the active project's latest SBOM, score and vulnerabilities.")(status)
+
+from sbombox_cli.commands.mcp import mcp
+app.command("mcp", rich_help_panel=CONFIGURE, help="Serve SBOMBox to a local AI agent over MCP (stdio).")(mcp)
 
 from sbombox_cli.commands.upgrade import upgrade
 app.command("upgrade", rich_help_panel=CONFIGURE, help="Upgrade to the current version published by SBOMBox.")(upgrade)

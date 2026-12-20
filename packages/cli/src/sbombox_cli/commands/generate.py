@@ -37,8 +37,9 @@ def _spec_format(value: str) -> str:
 @app.command()
 def generate(
     output: Path = typer.Option("sbom.json", "--output", "-o", help="File to write the SBOM to."),
-    format: str = typer.Option("cyclonedx", "--format", "-f", help="SBOM format: cyclonedx (CycloneDX 1.6) or spdx (SPDX 2.3)."),
+    format: str = typer.Option(None, "--format", "-f", help="SBOM format: cyclonedx (CycloneDX 1.6) or spdx (SPDX 2.3). Default: default_format in .sbombox.yml, else cyclonedx."),
     upload: bool = typer.Option(False, "--upload", help="Upload the SBOM to the active project after generating it."),
+    sign: bool = typer.Option(False, "--sign", help="Sign the SBOM keylessly with Sigstore (needs a CI OIDC identity)."),
     directory: Path = typer.Option(None, "--dir", help="Project directory to scan. Default: the current directory."),
     image: str = typer.Option(
         None, "--image", help="Container image to scan instead of a directory, e.g. ghcr.io/acme/api:1.4.0."
@@ -51,6 +52,10 @@ def generate(
     from sbombox_core.generate import detect_ecosystem, generate_with_report
     from sbombox_core.serialize import serialize_sbom
 
+    if not format:
+        from sbombox_cli.config import load_config
+
+        format = load_config().default_format  # noqa: A001
     if image and directory is not None:
         console.print("[red]Use --dir or --image, not both.[/red]")
         raise typer.Exit(code=2)
@@ -68,7 +73,7 @@ def generate(
             console.print(f"[red]Generation failed:[/red] {exc}")
             raise typer.Exit(code=4) from exc
         console.print(f"Image: [bold]{image}[/bold] - generated with [bold]{result.generator}[/bold]")
-        _finish(output, upload)
+        _finish(output, upload, sign)
         return
 
     root = (directory or Path(".")).resolve()
@@ -84,12 +89,16 @@ def generate(
         console.print(f"[red]Generation failed:[/red] {exc}")
         raise typer.Exit(code=4)
     describe_generation(console, result)
-    _finish(output, upload)
+    _finish(output, upload, sign)
 
 
-def _finish(output: Path, upload: bool) -> None:
-    """Report where the SBOM went and upload it if asked."""
+def _finish(output: Path, upload: bool, sign: bool = False) -> None:
+    """Report where the SBOM went, sign it and upload it if asked."""
     console.print(f"[green]SBOM written to {output}[/green]")
+    if sign:
+        from sbombox_cli.commands.sign import sign_sbom
+
+        sign_sbom(output)
     if upload:
         from sbombox_cli.commands.push import upload as upload_sbom
 

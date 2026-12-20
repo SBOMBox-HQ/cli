@@ -17,6 +17,7 @@ Usage::
 from __future__ import annotations
 
 import json
+from html import escape
 from typing import Any
 
 from sbombox_core.model.results import ComplianceResult, ScoreResult
@@ -137,6 +138,11 @@ def _render_sarif(result: ScoreResult | ComplianceResult) -> str:
     return json.dumps(sarif, indent=2)
 
 
+def _e(value: Any) -> str:
+    """Escape for HTML and XML text and attributes: requirement messages and names can carry SBOM text."""
+    return escape(str(value), quote=True)
+
+
 def _render_junit(result: ScoreResult | ComplianceResult) -> str:
     """JUnit XML for CI systems."""
     lines: list[str] = ['<?xml version="1.0" encoding="UTF-8"?>']
@@ -144,28 +150,30 @@ def _render_junit(result: ScoreResult | ComplianceResult) -> str:
     if isinstance(result, ScoreResult):
         total_tests = sum(len(c.features) for c in result.categories)
         failures = sum(1 for c in result.categories for f in c.features if f.score < 7.0)
-        lines.append(f'<testsuites tests="{total_tests}" failures="{failures}">')
-        lines.append(f'  <testsuite name="sbom-score" tests="{total_tests}" failures="{failures}">')
+        lines.append(f'<testsuites tests="{_e(total_tests)}" failures="{_e(failures)}">')
+        lines.append(f'  <testsuite name="sbom-score" tests="{_e(total_tests)}" failures="{_e(failures)}">')
         for cat in result.categories:
             for feat in cat.features:
                 name = f"{cat.name}.{feat.name}"
                 if feat.score < 7.0:
-                    lines.append(f'    <testcase name="{name}"><failure message="{feat.score}/10"/></testcase>')
+                    lines.append(f'    <testcase name="{_e(name)}"><failure message="{_e(feat.score)}/10"/></testcase>')
                 else:
-                    lines.append(f'    <testcase name="{name}"/>')
+                    lines.append(f'    <testcase name="{_e(name)}"/>')
         lines.append("  </testsuite>")
     else:
         total_tests = len(result.requirements)
         failures = sum(1 for r in result.requirements if r.status == "fail")
-        lines.append(f'<testsuites tests="{total_tests}" failures="{failures}">')
-        lines.append(f'  <testsuite name="compliance-{result.profile}" tests="{total_tests}" failures="{failures}">')
+        lines.append(f'<testsuites tests="{_e(total_tests)}" failures="{_e(failures)}">')
+        lines.append(
+            f'  <testsuite name="compliance-{_e(result.profile)}" tests="{_e(total_tests)}" failures="{_e(failures)}">'
+        )
         for req in result.requirements:
             if req.status == "fail":
-                lines.append(f'    <testcase name="{req.id}"><failure message="{req.message}"/></testcase>')
+                lines.append(f'    <testcase name="{_e(req.id)}"><failure message="{_e(req.message)}"/></testcase>')
             elif req.status == "partial":
-                lines.append(f'    <testcase name="{req.id}"><failure message="{req.message}"/></testcase>')
+                lines.append(f'    <testcase name="{_e(req.id)}"><failure message="{_e(req.message)}"/></testcase>')
             else:
-                lines.append(f'    <testcase name="{req.id}"/>')
+                lines.append(f'    <testcase name="{_e(req.id)}"/>')
         lines.append("  </testsuite>")
 
     lines.append("</testsuites>")
@@ -196,10 +204,13 @@ def _html_score(result: ScoreResult) -> str:
     rows = ""
     for cat in result.categories:
         for feat in cat.features:
-            rows += f"<tr><td>{cat.name}</td><td>{feat.name}</td><td>{feat.score}/10</td><td>{feat.numerator}/{feat.denominator}</td></tr>"
+            rows += (
+                f"<tr><td>{_e(cat.name)}</td><td>{_e(feat.name)}</td><td>{_e(feat.score)}/10</td>"
+                f"<td>{_e(feat.numerator)}/{_e(feat.denominator)}</td></tr>"
+            )
     return f"""
 <h1>SBOM Quality Report</h1>
-<p class="grade {grade_class}">{result.total}/10 (Grade {result.grade})</p>
+<p class="grade {_e(grade_class)}">{_e(result.total)}/10 (Grade {_e(result.grade)})</p>
 <table><tr><th>Category</th><th>Feature</th><th>Score</th><th>Coverage</th></tr>{rows}</table>"""
 
 
@@ -208,12 +219,16 @@ def _html_compliance(result: ComplianceResult) -> str:
     rows = ""
     for req in result.requirements:
         icon = {"pass": "✓", "partial": "~", "fail": "✗"}.get(req.status, "?")
-        rows += f'<tr><td>{icon}</td><td>{req.id}</td><td>{req.title}</td><td class="{req.status}">{req.status}</td></tr>'
+        rows += (
+            f"<tr><td>{_e(icon)}</td><td>{_e(req.id)}</td><td>{_e(req.title)}</td>"
+            f'<td class="{_e(req.status)}">{_e(req.status)}</td></tr>'
+        )
     return f"""
 <h1>Compliance Report</h1>
-<p class="grade {status_class}">{result.status}</p>
-<p>Profile: {result.profile} {result.profile_version}</p>
-<p>Required: {result.required_score}/10 | Optional: {result.optional_score}/10 | Overall: {result.overall}/10</p>
+<p class="grade {_e(status_class)}">{_e(result.status)}</p>
+<p>Profile: {_e(result.profile)} {_e(result.profile_version)}</p>
+<p>Required: {_e(result.required_score)}/10 | Optional: {_e(result.optional_score)}/10 | \
+Overall: {_e(result.overall)}/10</p>
 <table><tr><th></th><th>ID</th><th>Requirement</th><th>Status</th></tr>{rows}</table>"""
 
 

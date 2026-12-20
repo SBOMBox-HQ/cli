@@ -48,7 +48,7 @@ SYFT_CDX = {
 
 
 def _available(*commands: str):
-    return lambda c: c in commands
+    return lambda c, *_: c in commands
 
 
 def _fake(sbom_json: object | None, calls: list[list[str]], syft_fails: bytes | None = None):
@@ -78,6 +78,8 @@ def _generate(ref: str, sbom_json: object | None, tools=("docker", "syft"), **kw
     with (
         patch("sbombox_core.generate.image.subprocess.run", side_effect=run),
         patch("sbombox_core.generate.image._is_available", side_effect=_available(*tools)),
+        patch("sbombox_core.generate.image._resolve_command",
+              side_effect=lambda c: f"/usr/bin/{c}" if c in tools else None),
     ):
         result = generate_image(ref, **kw)
     return result, calls

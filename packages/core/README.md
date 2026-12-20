@@ -15,9 +15,11 @@ pip install sbombox-core
 ## Usage
 
 ```python
+from pathlib import Path
 from sbombox_core import load, validate_sbom, score, check_compliance, fix
 
-sbom = load("bom.json")                  # path, bytes or text; format auto-detected
+sbom = load(Path("bom.json"))            # a Path, bytes or text; format auto-detected
+# A str is always the document itself, never a file name: load(Path(...)) reads a file.
 
 result = score(sbom)
 print(result.total, result.grade)        # e.g. 8.12 B

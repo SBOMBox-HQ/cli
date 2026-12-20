@@ -43,6 +43,10 @@ def test_check_gates_on_score(tmp_path: Path) -> None:
     core = Path(__file__).resolve().parents[2] / "core"
     kept = tmp_path / "sbom.json"
     low = runner.invoke(app, ["check", "--dir", str(core), "--fail-under", "10", "--keep", str(kept)])
+    if low.exit_code == 4 and "No SBOM generator found" in low.output:
+        import pytest
+
+        pytest.skip("needs an SBOM generator on PATH (syft or uv); install.sh provides one")
     assert low.exit_code == 1, low.output
     assert kept.is_file()
     ok = runner.invoke(app, ["check", "--dir", str(core)])

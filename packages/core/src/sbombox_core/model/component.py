@@ -95,6 +95,9 @@ class Component(BaseModel):
     properties: dict[str, str] = Field(default_factory=dict)
     scope: str | None = None  # one of: required, optional, excluded
     group: str | None = None
+    #: Sub-components (CycloneDX nesting). Used for assemblies, such as a
+    #: product SBOM whose top-level components are the products' projects.
+    components: list[Component] = Field(default_factory=list)
 
     @field_validator("type", mode="before")
     @classmethod
@@ -193,3 +196,6 @@ class Component(BaseModel):
         """Return a human-readable ``group/name@version`` label."""
         name = f"{self.group}/{self.name}" if self.group else self.name
         return f"{name}@{self.version}" if self.version else name
+
+
+Component.model_rebuild()

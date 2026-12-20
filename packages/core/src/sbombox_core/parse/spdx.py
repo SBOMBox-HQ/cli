@@ -61,17 +61,37 @@ SUPPORTED_SPEC_VERSIONS: tuple[str, ...] = ("2.2", "2.3", "3.0")
 #: Relationship types that mean "the subject uses the object".
 _DEPENDENCY_RELATIONSHIPS = frozenset({"DEPENDS_ON", "CONTAINS", "STATIC_LINK", "DYNAMIC_LINK"})
 #: Relationship types that mean the same, with subject and object swapped.
-_INVERSE_DEPENDENCY_RELATIONSHIPS = frozenset({"DEPENDENCY_OF", "CONTAINED_BY"})
+#: The scoped ``*_DEPENDENCY_OF`` forms are what Yocto's create-spdx writes
+#: (``BUILD_DEPENDENCY_OF``, ``RUNTIME_DEPENDENCY_OF``).
+_INVERSE_DEPENDENCY_RELATIONSHIPS = frozenset(
+    {
+        "DEPENDENCY_OF",
+        "CONTAINED_BY",
+        "BUILD_DEPENDENCY_OF",
+        "RUNTIME_DEPENDENCY_OF",
+        "DEV_DEPENDENCY_OF",
+        "OPTIONAL_DEPENDENCY_OF",
+        "PROVIDED_DEPENDENCY_OF",
+        "TEST_DEPENDENCY_OF",
+    }
+)
 
 #: SPDX values that stand for "unknown" and must not be stored as data.
 _PLACEHOLDERS = frozenset({"NOASSERTION", "NONE"})
 
 _LICENSE_OPERATORS = re.compile(r"\s(AND|OR|WITH)\s|[()]")
-_TOOL_VERSION = re.compile(r"^(?P<name>.+?)[\s:@\-]+v?(?P<version>\d[\w.+\-]*)$")
+#: Longest creator string read as a tool name and version. Real ones are short;
+#: anything longer is cut first, so parsing a hostile document stays cheap.
+_MAX_TOOL_STRING = 256
+#: What may separate a tool's name from its version: ``syft-1.5.0``, ``syft 1.5.0``, ``syft:1.5``, ``x@2``.
+_TOOL_SEPARATORS = frozenset(" \t\n\r\f\v:@-")
 _EXTERNAL_REF = re.compile(r"^\s*(?P<category>\S+)\s+(?P<type>\S+)\s+(?P<locator>\S+)\s*$")
 _CHECKSUM = re.compile(r"^\s*(?P<algorithm>[A-Za-z0-9\-_]+)\s*:\s*(?P<value>\S+)\s*$")
 #: Splits camelCase so ``dependsOn`` can become ``DEPENDS_ON``.
 _CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+#: SPDX 2.x allows a reference type to be written as its RDF URI
+#: (``http://spdx.org/rdf/references/cpe23Type``), which Yocto does.
+_REFERENCE_TYPE_URI = re.compile(r"^https?://spdx\.org/rdf/references/", re.IGNORECASE)
 
 #: RDF namespaces and prefixes used by SPDX documents.
 _RDF_NS = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
@@ -290,12 +310,13 @@ def external_ref_type(entry: dict[str, Any]) -> str | None:
 
     SPDX 2.x JSON says ``referenceType``, SPDX 3.0 and the tag-value converter
     say ``externalRefType``.  Both reach this accessor so neither the parser nor
-    the validator has to know which dialect a document arrived in.
+    the validator has to know which dialect a document arrived in.  A type
+    given as its RDF URI is returned in the short form (``cpe23Type``).
     """
     for key in ("externalRefType", "referenceType"):
         text = _text(entry.get(key))
         if text:
-            return text
+            return _REFERENCE_TYPE_URI.sub("", text) or text
     return None
 
 
@@ -534,13 +555,45 @@ def _as_list(value: Any) -> list[Any]:
 
 def _parse_tool_string(raw: str) -> dict[str, Any]:
     """Split ``"syft-1.5.0"`` / ``"syft:1.5.0"`` into a tool name and version."""
-    text = raw.strip()
+    text = raw.strip()[:_MAX_TOOL_STRING].strip()
     if not text:
         return {}
-    match = _TOOL_VERSION.match(text)
-    if match:
-        return {"name": match.group("name").strip(), "version": match.group("version")}
+    split = _split_tool_version(text)
+    if split:
+        return {"name": split[0].strip(), "version": split[1]}
     return {"name": text}
+
+
+def _is_version_char(ch: str) -> bool:
+    return ch.isalnum() or ch in "_.+-"
+
+
+def _split_tool_version(text: str) -> tuple[str, str] | None:
+    """``(name, version)`` where ``version`` is the trailing ``[v]<digit>[\\w.+-]*`` after a separator.
+
+    The shortest name wins (``my-tool-2-1.0`` is ``my-tool`` version ``2-1.0``).
+    Single pass, linear in ``len(text)``: a backtracking regex doing the same
+    took seconds on a long hostile string.
+    """
+    end = len(text)
+    tail = end  # start of the longest suffix made only of version characters
+    while tail > 0 and _is_version_char(text[tail - 1]):
+        tail -= 1
+    for start in range(max(tail, 1), end):
+        if not text[start].isdecimal():
+            continue
+        sep_end = start - 1 if text[start - 1] == "v" else start
+        name_end = sep_end
+        while name_end > 0 and text[name_end - 1] in _TOOL_SEPARATORS:
+            name_end -= 1
+        if name_end == sep_end:
+            continue  # no separator before the version
+        if name_end == 0:
+            if sep_end < 2:
+                continue
+            name_end = 1  # the name needs a character, even a separator
+        return text[:name_end], text[start:]
+    return None
 
 
 def _tool_from_mapping(value: dict[str, Any]) -> dict[str, Any]:

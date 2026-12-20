@@ -8,6 +8,7 @@ Supports, in order of preference for a single-ecosystem project:
     - ``cyclonedx-npm`` (Node.js)
     - ``cargo-cyclonedx`` (Rust)
     - ``cyclonedx-gomod`` (Go)
+    - ``dotnet-CycloneDX`` (.NET / NuGet)
     - ``cdxgen`` (universal fallback)
     - ``syft`` (universal fallback)
 
@@ -23,7 +24,8 @@ import base64
 import contextlib
 import os
 import re
-import shutil
+import secrets
+import stat
 import subprocess
 import tempfile
 import tomllib
@@ -46,7 +48,7 @@ __all__ = [
 ]
 
 #: Ecosystems with a dedicated (package-manager-native) generator.
-NATIVE_ECOSYSTEMS = ("pypi", "npm", "cargo", "golang")
+NATIVE_ECOSYSTEMS = ("pypi", "npm", "cargo", "golang", "nuget")
 #: Package managers' own SBOM commands, per ecosystem, best first. Each is
 #: tried only when its lockfile is in the project and the tool is new enough
 #: (see ``lockfiles`` and ``min_version`` in :data:`GENERATORS`). They need
@@ -72,7 +74,16 @@ LOCKFILES: dict[str, tuple[str, ...]] = {
     "golang": ("go.sum",),
     "gem": ("Gemfile.lock",),
     "composer": ("composer.lock",),
+    # NuGet writes one lockfile per project, usually below the solution.
+    "nuget": ("packages.lock.json",),
 }
+#: Ecosystems whose lockfiles sit next to each project rather than at the root.
+NESTED_LOCKFILES = {"nuget"}
+#: .NET solution and project files; any of these at the root marks a NuGet project.
+DOTNET_SOLUTIONS = ("*.sln", "*.slnx")
+DOTNET_PROJECTS = ("*.csproj", "*.fsproj", "*.vbproj")
+#: Directories never searched for nested lockfiles.
+_SKIP_DIRS = {".git", "node_modules", ".venv", "target", "bin", "obj"}
 
 
 @dataclass
@@ -130,11 +141,20 @@ def _builtin_candidates(ecosystems: list[str], path: Path) -> list[str]:
 def missing_lockfiles(path: str | Path, ecosystems: list[str]) -> list[str]:
     """Ecosystems in ``ecosystems`` with no lockfile in ``path``."""
     root = Path(path)
-    return [
-        eco
-        for eco in ecosystems
-        if eco in LOCKFILES and not any((root / name).is_file() for name in LOCKFILES[eco])
-    ]
+    return [eco for eco in ecosystems if eco in LOCKFILES and not _has_lockfile(root, eco)]
+
+
+def _has_lockfile(root: Path, eco: str) -> bool:
+    names = LOCKFILES[eco]
+    if any((root / name).is_file() for name in names):
+        return True
+    if eco not in NESTED_LOCKFILES:
+        return False
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.startswith(".")]
+        if any(name in files for name in names):
+            return True
+    return False
 
 
 def generate(
@@ -180,9 +200,9 @@ def generate_with_report(
         generator = GENERATORS[name]
         # Aliases (e.g. "npm" and "cyclonedx-npm") run the same command line once.
         key = (generator["command"], *generator.get("args", []))
-        if key in tried or not _is_available(generator["command"]):
+        if key in tried or not _is_available(generator["command"], project_path):
             continue
-        if not _new_enough(generator):
+        if not _new_enough(generator, project_path):
             continue
         tried.add(key)
         try:
@@ -199,10 +219,10 @@ def generate_with_report(
 
     if errors:
         raise RuntimeError("; ".join(errors))
-    raise RuntimeError(
-        f"No SBOM generator found for ecosystems {ecosystems}. "
-        "Install one with: curl -fsSL https://sbombox.com/install.sh | sh"
-    )
+    hint = "Install one with: curl -fsSL https://sbombox.com/install.sh | sh"
+    if ecosystems == ["nuget"]:
+        hint = "Install the CycloneDX .NET tool with: dotnet tool install --global CycloneDX"
+    raise RuntimeError(f"No SBOM generator found for ecosystems {ecosystems}. {hint}")
 
 
 def detect_ecosystem(path: str | Path = ".") -> list[str]:
@@ -249,30 +269,149 @@ def detect_ecosystem(path: str | Path = ".") -> list[str]:
             if eco not in ecosystems:
                 ecosystems.append(eco)
 
+    if _dotnet_files(project_path) or any(
+        (project_path / name).is_file()
+        for name in ("packages.lock.json", "Directory.Packages.props", "packages.config")
+    ):
+        ecosystems.append("nuget")
+
     return ecosystems or ["generic"]
+
+
+def _dotnet_files(project_path: Path) -> list[Path]:
+    """Solution files at the root, else project files, sorted by name."""
+    for patterns in (DOTNET_SOLUTIONS, DOTNET_PROJECTS):
+        found = sorted(f for pattern in patterns for f in project_path.glob(pattern) if f.is_file())
+        if found:
+            return found
+    return []
+
+
+def _dotnet_args(project_path: Path, output_file: Path) -> list[str]:
+    """dotnet-CycloneDX arguments: the root solution (or project), else the directory.
+
+    Given a solution, the tool aggregates every project in it. Test projects
+    are left out, as they never ship.
+
+    Unless told otherwise the tool runs ``dotnet restore``, which evaluates the
+    repository's MSBuild files (and so can run code they define) and fetches
+    packages from the sources its ``NuGet.config`` names. When every project
+    already has restore output (``obj/project.assets.json``, e.g. after the
+    build step in CI), the restore is skipped. Generate SBOMs for repositories
+    you do not trust in a sandbox, or restore them there first.
+    """
+    files = _dotnet_files(project_path)
+    target = str(files[0]) if files else str(project_path)
+    args = [
+        target, "-o", str(output_file.parent), "-fn", output_file.name,
+        "-F", "Json", "-t", "-spv", "{version}",
+    ]
+    if _dotnet_restored(project_path):
+        args.append("--disable-package-restore")
+    return args
+
+
+def _dotnet_restored(project_path: Path) -> bool:
+    """True when every .NET project below ``project_path`` already has ``obj/project.assets.json``."""
+    projects = []
+    for dirpath, dirs, files in os.walk(project_path):
+        dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.startswith(".")]
+        projects += [Path(dirpath) for name in files if name.endswith((".csproj", ".fsproj", ".vbproj"))]
+    return bool(projects) and all((d / "obj" / "project.assets.json").is_file() for d in projects)
 
 
 # --------------------------------------------------------- internals
 
 
-def _is_available(command: str) -> bool:
-    """Check if a command is available on PATH."""
-    return shutil.which(command) is not None
+def _excluded_dirs(project_path: Path | None) -> set[Path]:
+    """Directories a generator binary must never come from: the current directory and the repository root."""
+    dirs = set()
+    for directory in (Path.cwd(), project_path):
+        if directory is None:
+            continue
+        try:
+            dirs.add(directory.resolve())
+        except OSError:
+            continue
+    return dirs
+
+
+def _resolve_command(command: str, project_path: Path | None = None) -> str | None:
+    """Absolute path of ``command`` from an absolute ``PATH`` entry, or ``None``.
+
+    Never from the current directory or the repository root: Windows searches
+    the current directory before ``PATH``, and that is usually the repository
+    being scanned, so a ``syft.exe`` committed there would otherwise run. A
+    ``PATH`` entry that is one of those directories is skipped, and so are
+    relative entries (``.``, empty). Subdirectories such as
+    ``node_modules/.bin`` are still searched: those tools are the point of
+    putting them on ``PATH``.
+    """
+    if os.sep in command or (os.altsep and os.altsep in command):
+        return None
+    exts = [""]
+    if os.name == "nt":
+        pathext = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";") if e]
+        exts = [""] if any(command.lower().endswith(e.lower()) for e in pathext) else pathext
+    excluded = _excluded_dirs(project_path)
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            continue
+        try:
+            if Path(entry).resolve() in excluded:
+                continue
+        except OSError:
+            continue
+        for ext in exts:
+            candidate = os.path.join(entry, command + ext)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    return None
+
+
+def _is_available(command: str, project_path: Path | None = None) -> bool:
+    """Check if a command is available on PATH (see :func:`_resolve_command`)."""
+    return _resolve_command(command, project_path) is not None
+
+
+def _run_tool(command: str, args: list[str], *, project_path: Path | None = None, **kwargs: Any) -> Any:
+    """``subprocess.run`` for ``command`` resolved to an absolute path (see :func:`_resolve_command`)."""
+    exe = _resolve_command(command, project_path)
+    if exe is None:
+        raise FileNotFoundError(f"{command} is not installed")
+    return _exec(command, exe, args, **kwargs)
+
+
+def _exec(command: str, exe: str, args: list[str], **kwargs: Any) -> Any:
+    if os.name == "nt":
+        # A .cmd/.bat shim has to be named in the command line, not as the executable.
+        return subprocess.run([exe, *args], **kwargs)
+    return subprocess.run([command, *args], executable=exe, **kwargs)
+
+
+def _tool_version(command: str, project_path: Path | None = None) -> tuple[int, ...] | None:
+    """``command --version`` as a tuple of ints, or ``None`` if unknown.
+
+    Resolved with the same rule as :func:`_run_tool`, and cached per resolved
+    binary, so a change of directory, repository or ``PATH`` is never answered
+    from another binary's cache entry.
+    """
+    exe = _resolve_command(command, project_path)
+    return None if exe is None else _version_of(command, exe)
 
 
 @cache
-def _tool_version(command: str) -> tuple[int, ...] | None:
-    """``command --version`` as a tuple of ints, or ``None`` if unknown."""
+def _version_of(command: str, exe: str) -> tuple[int, ...] | None:
     try:
-        proc = subprocess.run([command, "--version"], capture_output=True, timeout=30, check=True)
+        proc = _exec(command, exe, ["--version"], capture_output=True, timeout=30, check=True)
         out = proc.stdout.decode(errors="replace") if isinstance(proc.stdout, bytes) else ""
     except (OSError, subprocess.SubprocessError):
         return None
-    match = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", out[:1000])
     return tuple(int(part) for part in match.groups()) if match else None
 
 
-def _new_enough(generator: dict[str, Any]) -> bool:
+def _new_enough(generator: dict[str, Any], project_path: Path | None = None) -> bool:
     """True when the generator has no minimum version, or the tool meets it.
 
     An unknown version counts as too old: the next generator in the plan is a
@@ -281,7 +420,7 @@ def _new_enough(generator: dict[str, Any]) -> bool:
     minimum = generator.get("min_version")
     if minimum is None:
         return True
-    version = _tool_version(generator["command"])
+    version = _tool_version(generator["command"], project_path)
     return version is not None and version >= minimum
 
 
@@ -405,17 +544,17 @@ def _python_args(project_path: Path, workdir: Path) -> list[str]:
 
 def _uv_export(project_path: Path, target: Path) -> list[str] | None:
     """Export uv.lock to a pinned requirements file; ``None`` if that fails."""
-    if not _is_available("uv"):
+    if not _is_available("uv", project_path):
         return None
-    base = ["uv", "export", "--frozen", "--no-hashes", "--no-header", "--format", "requirements-txt"]
+    base = ["export", "--frozen", "--no-hashes", "--no-header", "--format", "requirements-txt"]
     # --all-packages covers every member of a uv workspace (exporting only the
     # root of a workspace yields an empty list). Older uv lacks these flags, so
     # fall back to the single-project form.
     for flags in (["--all-packages", "--no-emit-workspace"], ["--no-emit-project"]):
         try:
-            subprocess.run([*base, *flags, "-o", str(target)], cwd=project_path,
-                           capture_output=True, check=True, timeout=120)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
+            _run_tool("uv", [*base, *flags, "-o", str(target)], project_path=project_path, cwd=project_path,
+                      capture_output=True, check=True, timeout=120)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
             continue
         if target.is_file():
             return target.read_text().splitlines()
@@ -438,13 +577,26 @@ def _run_generator(
     fmt: str,
     ecosystem: str | None = None,
 ) -> Sbom:
-    """Run a generator command and parse the output."""
+    """Run a generator command and parse the output.
+
+    The output goes to a fresh private temporary directory, never into the
+    repository: a file there (or a symlink planted in the checkout) would let
+    the scanned repository choose what gets overwritten.
+    """
     command = generator["command"]
-    output_file = project_path / ".sbombox-output.json"
 
     with tempfile.TemporaryDirectory(prefix="sbombox-") as tmp:
+        workdir = Path(tmp)
+        output_file = workdir / "sbom.json"
+        # cargo-cyclonedx can only write next to each Cargo.toml; a random name
+        # means nothing in the checkout can be waiting there for it.
+        cargo_name = f".sbombox-{secrets.token_hex(8)}" if command == "cargo-cyclonedx" else ""
         if command == "cyclonedx-py":
-            args_template = _python_args(project_path, Path(tmp))
+            args_template = _python_args(project_path, workdir)
+        elif command == "dotnet-CycloneDX":
+            args_template = _dotnet_args(project_path, output_file)
+        elif cargo_name:
+            args_template = [a if a != CARGO_OUTPUT_NAME else cargo_name for a in generator.get("args", [])]
         else:
             args_template = generator.get("args", [])
 
@@ -463,10 +615,13 @@ def _run_generator(
 
         label = generator.get("label", command)
         try:
-            proc = subprocess.run([command, *args], cwd=project_path, capture_output=True, check=True, timeout=300)
+            proc = _run_tool(command, args, project_path=project_path, cwd=project_path,
+                             capture_output=True, check=True, timeout=300)
             if generator.get("stdout"):
                 # Built-in commands such as `npm sbom` only print the document.
                 output_file.write_bytes(proc.stdout if isinstance(proc.stdout, bytes) else b"")
+            elif cargo_name:
+                _copy_regular_file(project_path / f"{cargo_name}.json", output_file)
             if not output_file.is_file() or output_file.stat().st_size == 0:
                 raise RuntimeError(f"Generator {label} produced no output.")
             from sbombox_core import load
@@ -484,15 +639,26 @@ def _run_generator(
         except subprocess.CalledProcessError as exc:
             # Surface the generator's own diagnostics: without them a bare exit
             # code gives the caller nothing to act on.
-            stderr = (exc.stderr or b"").decode(errors="replace").strip()
+            stderr = (exc.stderr or b"").decode(errors="replace").strip()[:4000]
             raise RuntimeError(f"Generator {label} failed: {_explain_failure(command, stderr) or exc}") from exc
-        except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        except (OSError, subprocess.TimeoutExpired) as exc:
             raise RuntimeError(f"Generator {label} failed: {exc}") from exc
         finally:
-            # Never leave a partial/empty output file in the user's project.
-            output_file.unlink(missing_ok=True)
-            if command == "cargo-cyclonedx":
-                _remove_member_outputs(project_path, output_file.name)
+            if cargo_name:
+                _remove_member_outputs(project_path, f"{cargo_name}.json")
+
+
+def _copy_regular_file(source: Path, target: Path) -> None:
+    """Copy ``source`` to ``target`` only if it is a regular file (never through a symlink)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(source, flags)
+    except FileNotFoundError:
+        return
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise RuntimeError(f"{source.name} is not a regular file.")
+        target.write_bytes(handle.read())
 
 
 def _gen_cyclonedx_py(project_path: Path, fmt: str) -> Sbom:
@@ -501,10 +667,11 @@ def _gen_cyclonedx_py(project_path: Path, fmt: str) -> Sbom:
 
 
 #: cargo-cyclonedx writes ``<name>.json`` next to every Cargo.toml in the
-#: workspace; naming it after our output file puts the root crate's SBOM where
-#: the runner reads it (members' copies are removed afterwards). It supports
+#: workspace; the runner picks a random name per run, reads the root crate's
+#: copy and removes the members' copies. It supports
 #: CycloneDX up to 1.5 and defaults to 1.3.
-CARGO_ARGS = ["cyclonedx", "--format", "json", "--spec-version", "1.5", "--override-filename", ".sbombox-output"]
+CARGO_OUTPUT_NAME = "{cargo_output}"
+CARGO_ARGS = ["cyclonedx", "--format", "json", "--spec-version", "1.5", "--override-filename", CARGO_OUTPUT_NAME]
 #: ``mod`` covers every module the main module's packages require; ``-json``
 #: because the default output is XML.
 GOMOD_ARGS = ["mod", "-json", "-output", "{output}", "{path}"]
@@ -593,6 +760,17 @@ GENERATORS: dict[str, dict[str, Any]] = {
     "cyclonedx-gomod": {
         "command": "cyclonedx-gomod",
         "args": GOMOD_ARGS,
+    },
+    # Arguments are chosen per project layout by ``_dotnet_args``.
+    "nuget": {
+        "command": "dotnet-CycloneDX",
+        "label": "CycloneDX .NET",
+        "args": [],
+    },
+    "cyclonedx-dotnet": {
+        "command": "dotnet-CycloneDX",
+        "label": "CycloneDX .NET",
+        "args": [],
     },
     "cdxgen": {
         "command": "cdxgen",

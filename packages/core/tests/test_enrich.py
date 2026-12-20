@@ -261,3 +261,35 @@ class TestEnrichComponentDispatch:
         component = Component(name="orphan", version="0.1")
         result = enrich_component(component)
         assert result is component
+
+
+# ------------------------------------------------------- URL escaping
+
+
+class TestUrlEscaping:
+    """A package name from an SBOM cannot add path segments or a query to a registry URL."""
+
+    def test_pypi_name_with_traversal_is_one_segment(self) -> None:
+        mock_client = _make_mock_client({}, status_code=404)
+        with _patch_client(mock_client):
+            _enrich_pypi(Component(name="x", version="1"), _parsed(name="../../admin?x=1", version="1#f"))
+        url = mock_client.get.call_args[0][0]
+        assert url == "https://pypi.org/pypi/..%2F..%2Fadmin%3Fx%3D1/1%23f/json"
+
+    def test_npm_scoped_name_is_kept_and_escaped(self) -> None:
+        from sbombox_core.enrich import _enrich_npm
+
+        mock_client = _make_mock_client({}, status_code=404)
+        with _patch_client(mock_client):
+            _enrich_npm(Component(name="pkg", version="1.0.0"), _parsed(type="npm", namespace="@scope", name="pkg",
+                                                                        version="1.0.0"))
+        assert mock_client.get.call_args[0][0] == "https://registry.npmjs.org/%40scope%2Fpkg/1.0.0"
+
+    def test_maven_query_is_parameterised(self) -> None:
+        mock_client = _make_mock_client({"response": {"docs": []}})
+        with _patch_client(mock_client):
+            _enrich_maven(Component(name="a", version="1"),
+                          _parsed(type="maven", namespace='g" OR x:"y', name="a&rows=999", version="1"))
+        params = mock_client.get.call_args.kwargs["params"]
+        assert params["rows"] == "1"
+        assert params["q"] == 'g:"g\\" OR x:\\"y" AND a:"a&rows=999" AND v:"1"'

@@ -1,7 +1,7 @@
 """Tests for the package's public surface - :func:`sbombox_core.load`.
 
 ``load()`` is the one function most callers ever touch, and its job is to accept
-whatever the caller happens to be holding: a ``Path``, a filename string, raw
+whatever the caller happens to be holding: a ``Path``, raw
 bytes, or the document itself as text.  The interesting cases are therefore the
 ambiguous ones - a string that could be a path or a document - and the failures,
 which have to name the actual problem rather than a generic "could not parse".
@@ -10,7 +10,7 @@ which have to name the actual problem rather than a generic "could not parse".
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import pytest
 import sbombox_core
@@ -24,11 +24,6 @@ from sbombox_core import (
 )
 
 from tests.fixtures import CDX_JSON, CDX_XML, CDX_YAML, DOCUMENTS, SPDX_JSON, SPDX_TAG_VALUE
-
-if TYPE_CHECKING:
-    # pytest resolves fixtures by parameter *name*, so the annotations on the
-    # fixture signatures below are never evaluated and ``Path`` stays typing-only.
-    from pathlib import Path
 
 CDX_TEXT = json.dumps(CDX_JSON)
 SPDX_TEXT = json.dumps(SPDX_JSON)
@@ -91,8 +86,27 @@ def test_load_accepts_a_path_object(tree: dict[str, Path]) -> None:
     assert sbom.summary()["components"] == 2
 
 
-def test_load_accepts_a_path_string(tree: dict[str, Path]) -> None:
-    assert load(str(tree["json"])).summary()["components"] == 2
+def test_a_path_string_is_never_opened(tree: dict[str, Path]) -> None:
+    """A str is the document: text from an upload must not make the server read a local file."""
+    with pytest.raises(SbomParseError, match=r"pathlib\.Path"):
+        load(str(tree["json"]))
+
+
+def test_load_accepts_any_pathlike(tree: dict[str, Path]) -> None:
+    import os
+
+    class Wrapped(os.PathLike):
+        def __fspath__(self) -> str:
+            return str(tree["json"])
+
+    assert load(Wrapped()).summary()["components"] == 2
+
+
+@pytest.mark.parametrize("name", ["/etc/passwd", "../../etc/hosts", "~/.ssh/id_rsa", "C:/Windows/win.ini"])
+def test_hostile_path_strings_are_refused_without_touching_disk(name: str, monkeypatch) -> None:
+    monkeypatch.setattr("sbombox_core.read_sbom_file", lambda *a, **k: pytest.fail("a str was opened"))
+    with pytest.raises(SbomParseError):
+        load(name)
 
 
 @pytest.mark.parametrize("key", ["xml", "yaml", "spdx", "extensionless"])
@@ -125,7 +139,7 @@ def test_load_accepts_tag_value_text() -> None:
 
 def test_a_relative_path_is_resolved_against_the_cwd(tree: dict[str, Path], monkeypatch) -> None:
     monkeypatch.chdir(tree["json"].parent)
-    assert load("bom.json").summary()["components"] == 2
+    assert load(Path("bom.json")).summary()["components"] == 2
 
 
 # --------------------------------------------------------------------------- #
@@ -155,19 +169,14 @@ def test_a_hint_cannot_contradict_the_content() -> None:
 def test_a_path_that_does_not_exist_says_it_could_not_be_read(tree: dict[str, Path]) -> None:
     """The useful message is "no such file", not "cannot detect SBOM format"."""
     with pytest.raises(SbomParseError, match="(?i)read|open|exist"):
-        load(str(tree["json"].parent / "absent.json"))
+        load(tree["json"].parent / "absent.json")
 
 
-def test_an_extensionless_path_that_does_not_exist_is_still_a_path(tree: dict[str, Path]) -> None:
-    """A dotted or nested name is a path even before the file exists."""
-    with pytest.raises(SbomParseError, match="(?i)read|open|exist"):
-        load(str(tree["json"].parent / "absent"))
-
-
-def test_a_dotted_relative_name_is_treated_as_a_path(monkeypatch, tmp_path: Path) -> None:
-    monkeypatch.chdir(tmp_path)
-    with pytest.raises(SbomParseError, match="(?i)read|open|exist"):
-        load("./missing/bom")
+@pytest.mark.parametrize("name", ["bom.json", "out/bom", "./missing/bom"])
+def test_a_str_file_name_gets_a_hint_not_a_parse_error(name: str) -> None:
+    """A dotted, nested or SBOM-suffixed name is clearly meant as a file: say how to load one."""
+    with pytest.raises(SbomParseError, match=r"pathlib\.Path"):
+        load(name)
 
 
 def test_a_document_starting_with_a_brace_is_never_a_path() -> None:

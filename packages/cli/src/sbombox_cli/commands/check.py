@@ -29,6 +29,10 @@ def check(
 
     from sbombox_cli.commands.generate import describe_generation
 
+    if profile:
+        from sbombox_cli.commands.compliance import known_profile
+
+        profile = known_profile(profile)
     root = directory.resolve()
     ecosystems = detect_ecosystem(root)
     if ecosystems == ["generic"]:

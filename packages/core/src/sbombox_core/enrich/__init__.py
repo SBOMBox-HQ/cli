@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -99,6 +100,16 @@ def _detect_registry(purl_type: str) -> str | None:
     return mapping.get(purl_type)
 
 
+def _seg(value: Any) -> str:
+    """One URL path segment, fully escaped: a package name from an SBOM must not add path or query."""
+    return quote(str(value or ""), safe="")
+
+
+def _solr(value: Any) -> str:
+    """A Solr phrase value: quotes and backslashes escaped."""
+    return str(value or "").replace("\\", "\\\\").replace('"', '\\"')
+
+
 def _get_client(client: Any) -> tuple[httpx.Client, bool]:
     """Return an httpx.Client and whether we created it (so caller can close)."""
     if client is not None:
@@ -110,7 +121,7 @@ def _enrich_pypi(component: Component, parsed: Any, client: Any = None) -> Compo
     """Enrich from PyPI."""
     c, owned = _get_client(client)
     try:
-        url = f"https://pypi.org/pypi/{parsed.name}/{parsed.version}/json"
+        url = f"https://pypi.org/pypi/{_seg(parsed.name)}/{_seg(parsed.version)}/json"
         resp = c.get(url)
         if resp.status_code != 200:
             _log.warning("PyPI returned %s for %s", resp.status_code, url)
@@ -146,7 +157,8 @@ def _enrich_npm(component: Component, parsed: Any, client: Any = None) -> Compon
     """Enrich from npm."""
     c, owned = _get_client(client)
     try:
-        url = f"https://registry.npmjs.org/{parsed.name}/{parsed.version}"
+        package = f"{parsed.namespace}/{parsed.name}" if parsed.namespace else parsed.name
+        url = f"https://registry.npmjs.org/{_seg(package)}/{_seg(parsed.version)}"
         resp = c.get(url)
         if resp.status_code != 200:
             _log.warning("npm returned %s for %s", resp.status_code, url)
@@ -186,7 +198,7 @@ def _enrich_crates(component: Component, parsed: Any, client: Any = None) -> Com
     """Enrich from crates.io."""
     c, owned = _get_client(client)
     try:
-        url = f"https://crates.io/api/v1/crates/{parsed.name}/{parsed.version}"
+        url = f"https://crates.io/api/v1/crates/{_seg(parsed.name)}/{_seg(parsed.version)}"
         resp = c.get(url)
         if resp.status_code != 200:
             _log.warning("crates.io returned %s for %s", resp.status_code, url)
@@ -225,11 +237,9 @@ def _enrich_maven(component: Component, parsed: Any, client: Any = None) -> Comp
         group = parsed.namespace
         artifact = parsed.name
         version = parsed.version
-        url = (
-            "https://search.maven.org/solrsearch/select"
-            f"?q=g:{group}+AND+a:{artifact}+AND+v:{version}&rows=1&wt=json"
-        )
-        resp = c.get(url)
+        url = "https://search.maven.org/solrsearch/select"
+        query = f'g:"{_solr(group)}" AND a:"{_solr(artifact)}" AND v:"{_solr(version)}"'
+        resp = c.get(url, params={"q": query, "rows": "1", "wt": "json"})
         if resp.status_code != 200:
             _log.warning("Maven returned %s for %s", resp.status_code, url)
             return component
@@ -261,7 +271,10 @@ def _enrich_deps_dev(component: Component, parsed: Any, client: Any = None) -> C
         name = parsed.name
         if parsed.namespace:
             name = f"{parsed.namespace}:{name}" if parsed.type == "maven" else f"{parsed.namespace}/{name}"
-        url = f"https://api.deps.dev/v3alpha/systems/{system}/packages/{name}/versions/{parsed.version}"
+        url = (
+            f"https://api.deps.dev/v3alpha/systems/{_seg(system)}/packages/{_seg(name)}"
+            f"/versions/{_seg(parsed.version)}"
+        )
         resp = c.get(url)
         if resp.status_code != 200:
             _log.warning("deps.dev returned %s for %s", resp.status_code, url)
@@ -293,7 +306,7 @@ def _enrich_ecosystems(component: Component, parsed: Any, client: Any = None) ->
             "maven": "repo1.maven.org",
         }
         registry = registry_map.get(parsed.type, parsed.type)
-        url = f"https://packages.ecosyste.ms/api/v1/registries/{registry}/packages/{parsed.name}"
+        url = f"https://packages.ecosyste.ms/api/v1/registries/{_seg(registry)}/packages/{_seg(parsed.name)}"
         resp = c.get(url)
         if resp.status_code != 200:
             _log.warning("ecosyste.ms returned %s for %s", resp.status_code, url)

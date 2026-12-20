@@ -9,7 +9,7 @@ The public surface is intentionally small::
 
     from sbombox_core import load, validate_sbom
 
-    sbom = load("bom.json")            # path, bytes or text; format auto-detected
+    sbom = load(Path("bom.json"))      # a Path, bytes or text; format auto-detected
     report = validate_sbom(sbom)       # semantic findings, never raises
 
 Callers that need finer control can drop a level: :func:`parse_sbom` for the
@@ -19,6 +19,7 @@ document, and :mod:`sbombox_core.model` for the data model itself.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from sbombox_core.compliance import check_compliance
@@ -52,7 +53,7 @@ from sbombox_core.validate import (
 #: Kept in step with ``[project].version`` in ``pyproject.toml``.  A literal
 #: rather than ``importlib.metadata`` so the value is still correct when the
 #: package is imported straight from a source tree.
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 __all__ = [
     "Component",
@@ -100,9 +101,12 @@ def load(path_or_content: PathOrContent, format: str | SbomFormat | None = None)
     call handles every document SBOMBox can read.
 
     Args:
-        path_or_content: A filesystem path, or the document itself as ``bytes``
-            or ``str``.  A ``str`` is treated as a path when it looks like one
-            - see :func:`_is_path_like` - and as content otherwise.
+        path_or_content: A filesystem path (:class:`~pathlib.Path` or any
+            ``os.PathLike``), or the document itself as ``bytes`` or ``str``.
+            A ``str`` is always the document, never a file name, so text
+            from an upload cannot make the caller read a local file. A ``str``
+            that looks like a file name is refused with a hint to pass a
+            ``Path``.
         format: Optional format hint, ``"cyclonedx"`` or ``"spdx"``.  Useful for
             documents delivered without a name whose container is ambiguous.
             A hint that contradicts the content is an error, not a fallback:
@@ -119,30 +123,34 @@ def load(path_or_content: PathOrContent, format: str | SbomFormat | None = None)
         MalformedDocumentError: if it is a recognised serialisation that is
             broken (truncated JSON, ill-formed XML).
     """
-    if isinstance(path_or_content, Path):
-        return read_sbom_file(path_or_content)
-
     if isinstance(path_or_content, (bytes, bytearray)):
         return parse_sbom(bytes(path_or_content), format=format)
 
     if isinstance(path_or_content, str):
         text = path_or_content
         if _is_path_like(text):
-            return read_sbom_file(text)
+            shown = text.strip()[:80]
+            raise SbomParseError(
+                f"load() was given a str that looks like a file name ({shown!r}). A str is always parsed as the "
+                f"document itself; to read a file pass a path: load(pathlib.Path({shown!r}))."
+            )
         return parse_sbom(text, format=format)
+
+    if isinstance(path_or_content, os.PathLike):
+        return read_sbom_file(Path(path_or_content))
 
     raise TypeError(f"load() expects a path, bytes or str, got {type(path_or_content).__name__}")
 
 
 def _is_path_like(text: str) -> bool:
-    """Decide whether a ``str`` argument names a file rather than holds a document.
+    """Whether a ``str`` argument looks like a file name rather than a document.
 
-    Every serialisation SBOMBox reads starts with markup - ``{`` for JSON, ``<``
-    for XML - or spans several lines, and no plausible filename does either.
-    What survives that filter is settled by a known SBOM extension, then by the
-    shape of the string, then by the filesystem, so ``load("bom.json")`` and
-    ``load("out/bom")`` both report a missing file rather than a mysterious
-    parse error, while ``load(handle.read())`` parses the text.
+    Used only to give a helpful error: a ``str`` is never opened. Every
+    serialisation SBOMBox reads starts with markup - ``{`` for JSON, ``<`` for
+    XML - or spans several lines, and no plausible filename does either. What
+    survives that filter counts as a file name when it has a known SBOM
+    extension or is a dotted, relative or absolute path. The filesystem is
+    never consulted.
     """
     candidate = text.strip()
     if not candidate or len(candidate) > _MAX_PATH_LENGTH:
@@ -157,6 +165,4 @@ def _is_path_like(text: str) -> bool:
         return True
     # A dotted or relative/absolute name is a path even when it has no SBOM
     # extension and does not exist yet - the caller meant a file.
-    if len(path.parts) > 1 or candidate[0] in ".~":
-        return True
-    return path.is_file()
+    return len(path.parts) > 1 or candidate[0] in ".~"

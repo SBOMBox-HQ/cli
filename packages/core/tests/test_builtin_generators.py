@@ -51,7 +51,17 @@ def _npm_project(tmp_path: Path) -> Path:
 
 
 def _available(*commands: str):
-    return lambda c: c in commands
+    return lambda c, *_: f"/usr/bin/{c}" if c in commands else None
+
+def _out(cmd) -> Path:
+    """Where a generator's argv tells it to write its SBOM."""
+    for flag in ("--output-file", "--out", "--file", "-output"):
+        if flag in cmd:
+            return Path(cmd[cmd.index(flag) + 1])
+    if "-fn" in cmd:
+        return Path(cmd[cmd.index("-o") + 1]) / cmd[cmd.index("-fn") + 1]
+    return Path(cmd[cmd.index("-o") + 1])
+
 
 
 # --------------------------------------------------------------- planning
@@ -114,7 +124,7 @@ def test_npm_sbom_output_is_read_from_stdout(tmp_path: Path) -> None:
 
     with (
         patch("sbombox_core.generate.subprocess.run", side_effect=run),
-        patch("sbombox_core.generate._is_available", side_effect=_available("npm")),
+        patch("sbombox_core.generate._resolve_command", side_effect=_available("npm")),
         patch("sbombox_core.generate._tool_version", return_value=(12, 2, 0)),
     ):
         result = generate_with_report(tmp_path, ["npm"])
@@ -131,12 +141,12 @@ def test_old_npm_falls_back_to_cyclonedx_npm(tmp_path: Path) -> None:
 
     def run(cmd, **kwargs):
         calls.append(list(cmd))
-        (tmp_path / ".sbombox-output.json").write_text(json.dumps(_NPM_CDX))
+        _out(cmd).write_text(json.dumps(_NPM_CDX))
         return MagicMock(returncode=0)
 
     with (
         patch("sbombox_core.generate.subprocess.run", side_effect=run),
-        patch("sbombox_core.generate._is_available", side_effect=_available("npm", "cyclonedx-npm")),
+        patch("sbombox_core.generate._resolve_command", side_effect=_available("npm", "cyclonedx-npm")),
         patch("sbombox_core.generate._tool_version", return_value=(8, 19, 4)),
     ):
         result = generate_with_report(tmp_path, ["npm"])
@@ -153,7 +163,7 @@ def test_stale_lockfile_error_is_explained(tmp_path: Path) -> None:
 
     with (
         patch("sbombox_core.generate.subprocess.run", side_effect=run),
-        patch("sbombox_core.generate._is_available", side_effect=_available("npm")),
+        patch("sbombox_core.generate._resolve_command", side_effect=_available("npm")),
         patch("sbombox_core.generate._tool_version", return_value=(12, 2, 0)),
         pytest.raises(RuntimeError, match=r"Run `npm install`, commit package-lock.json"),
     ):
@@ -170,12 +180,12 @@ def test_empty_builtin_sbom_falls_through(tmp_path: Path) -> None:
     def run(cmd, **kwargs):
         calls.append(list(cmd))
         body = empty if cmd[0] == "uv" else _NPM_CDX
-        (tmp_path / ".sbombox-output.json").write_text(json.dumps(body))
+        _out(cmd).write_text(json.dumps(body))
         return MagicMock(returncode=0)
 
     with (
         patch("sbombox_core.generate.subprocess.run", side_effect=run),
-        patch("sbombox_core.generate._is_available", side_effect=_available("uv", "cyclonedx-py")),
+        patch("sbombox_core.generate._resolve_command", side_effect=_available("uv", "cyclonedx-py")),
         patch("sbombox_core.generate._tool_version", return_value=(0, 12, 0)),
     ):
         result = generate_with_report(tmp_path, ["pypi"])
@@ -203,7 +213,7 @@ def test_pnpm_hashes_are_filled_from_the_lockfile(tmp_path: Path) -> None:
 
     with (
         patch("sbombox_core.generate.subprocess.run", side_effect=run),
-        patch("sbombox_core.generate._is_available", side_effect=_available("pnpm")),
+        patch("sbombox_core.generate._resolve_command", side_effect=_available("pnpm")),
         patch("sbombox_core.generate._tool_version", return_value=(11, 28, 12)),
     ):
         result = generate_with_report(tmp_path, ["npm"], fmt="cyclonedx-1.6")
@@ -238,7 +248,7 @@ def test_uv_sdist_hashes_are_promoted(tmp_path: Path) -> None:
 
     with (
         patch("sbombox_core.generate.subprocess.run", side_effect=run),
-        patch("sbombox_core.generate._is_available", side_effect=_available("uv")),
+        patch("sbombox_core.generate._resolve_command", side_effect=_available("uv")),
         patch("sbombox_core.generate._tool_version", return_value=(0, 12, 23)),
     ):
         result = generate_with_report(tmp_path, ["pypi"])
@@ -258,18 +268,22 @@ def test_cargo_member_copies_are_cleaned_up(tmp_path: Path) -> None:
     (tmp_path / "Cargo.lock").write_text("")
     member = tmp_path / "crates" / "core"
     member.mkdir(parents=True)
+    seen: list[str] = []
 
     def run(cmd, **kwargs):
         # cargo-cyclonedx writes <override>.json beside every Cargo.toml.
+        name = cmd[cmd.index("--override-filename") + 1] + ".json"
+        seen.append(name)
         for d in (tmp_path, member):
-            (d / ".sbombox-output.json").write_text(json.dumps(_NPM_CDX))
+            (d / name).write_text(json.dumps(_NPM_CDX))
         return MagicMock(returncode=0)
 
     with (
         patch("sbombox_core.generate.subprocess.run", side_effect=run),
-        patch("sbombox_core.generate._is_available", side_effect=_available("cargo-cyclonedx")),
+        patch("sbombox_core.generate._resolve_command", side_effect=_available("cargo-cyclonedx")),
     ):
         result = generate_with_report(tmp_path, ["cargo"])
 
     assert result.generator == "cargo-cyclonedx"
-    assert not list(tmp_path.rglob(".sbombox-output.json"))
+    assert seen[0].startswith(".sbombox-") and seen[0] != ".sbombox-output.json"  # unpredictable name
+    assert not list(tmp_path.rglob(seen[0]))

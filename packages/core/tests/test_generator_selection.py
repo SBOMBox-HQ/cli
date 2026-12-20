@@ -41,3 +41,17 @@ def test_lockfile_present(tmp_path: Path) -> None:
 
 def test_npm_reads_lockfile_without_node_modules() -> None:
     assert "--package-lock-only" in GENERATORS["npm"]["args"]
+
+
+def test_dotnet_projects_are_detected(tmp_path: Path) -> None:
+    (tmp_path / "App.csproj").write_text("<Project/>")
+    assert detect_ecosystem(tmp_path) == ["nuget"]
+    assert missing_lockfiles(tmp_path, ["nuget"]) == ["nuget"]
+    assert plan_generators(["nuget"]) == ["nuget", "cdxgen", "syft"]
+
+
+def test_dotnet_lockfile_in_bin_or_obj_does_not_count(tmp_path: Path) -> None:
+    (tmp_path / "App.sln").write_text("")
+    (tmp_path / "obj").mkdir()
+    (tmp_path / "obj" / "packages.lock.json").write_text("{}")
+    assert missing_lockfiles(tmp_path, ["nuget"]) == ["nuget"]

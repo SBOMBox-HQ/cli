@@ -190,3 +190,35 @@ class TestEntryPoint:
         result = runner.invoke(cli_main.app, ["config", "--telemetry", "status"])
         assert "off (turned off" in result.output
         assert runner.invoke(cli_main.app, ["config", "--telemetry", "maybe"]).exit_code == 2
+
+
+class TestCiNotice:
+    """In CI nobody is asked, so every run says on stderr that usage data is sent and how to stop it."""
+
+    def test_printed_in_ci(self, monkeypatch, capsys):
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        telemetry.notice_in_ci("push")
+        err = capsys.readouterr().err
+        assert err.count("\n") == 1
+        assert "SBOMBOX_NO_TELEMETRY" in err
+
+    def test_not_printed_when_off_or_outside_ci(self, monkeypatch, capsys):
+        telemetry.notice_in_ci("push")
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        telemetry.notice_in_ci("push", flag=True)
+        telemetry.notice_in_ci("config")
+        monkeypatch.setenv("SBOMBOX_NO_TELEMETRY", "1")
+        telemetry.notice_in_ci("push")
+        assert capsys.readouterr().err == ""
+
+    def test_notice_goes_to_stderr_not_stdout(self, monkeypatch, tmp_path):
+        """`push --json` and `mcp` own stdout; the notice must never land there."""
+        from typer.testing import CliRunner
+
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        sbom = tmp_path / "sbom.json"
+        sbom.write_text(json.dumps({"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1}))
+        result = CliRunner().invoke(cli_main.app, ["score", str(sbom), "--format", "json"])
+        assert result.exit_code == 0, result.output
+        assert "SBOMBOX_NO_TELEMETRY" in result.stderr
+        assert "SBOMBOX_NO_TELEMETRY" not in result.stdout

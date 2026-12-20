@@ -1,56 +1,69 @@
 name: CRA Readiness
 version: "1.0"
 description: >
-  EU Cyber Resilience Act (CRA) - SBOM readiness check.  Verifies that the
-  SBOM contains the data elements needed for CRA Annex I compliance.
+  EU Cyber Resilience Act (Regulation (EU) 2024/2847) - SBOM readiness check.
+  Verifies that the SBOM contains the data elements a manufacturer needs to
+  meet the SBOM obligation in Annex I Part II(1) (identify and document the
+  components of the product, covering at least its top-level dependencies, in
+  a commonly used machine-readable format) and to include the SBOM in the
+  technical documentation required by Annex VII(2)(b). The CRA does not list
+  SBOM fields itself; the element checks follow common practice (BSI
+  TR-03183-2) for meeting those clauses. This is guidance, not legal advice.
 requirements:
+  # Annex I Part II(1): identify and document the components contained in the product.
   - id: cra-1
     title: "Component name"
-    section_ref: "I.1"
+    section_ref: "Annex I Part II(1)"
     level: required
     check: name_present
   - id: cra-2
     title: "Component version"
-    section_ref: "I.2"
+    section_ref: "Annex I Part II(1)"
     level: required
     check: version_present
   - id: cra-3
     title: "Component purl"
-    section_ref: "I.3"
+    section_ref: "Annex I Part II(1)"
     level: required
     check: purl_present
   - id: cra-4
     title: "Supplier information"
-    section_ref: "I.4"
+    section_ref: "Annex I Part II(1)"
     level: required
     check: supplier_present
+  # Unique identification of each component; supports vulnerability matching.
   - id: cra-5
     title: "Hash digests"
-    section_ref: "II.1"
+    section_ref: "Annex I Part II(1)"
     level: required
     check: hashes_present
+  # Not named in the CRA; expected by BSI TR-03183-2, which is commonly used to meet Annex I Part II(1).
   - id: cra-6
     title: "License information"
-    section_ref: "II.2"
+    section_ref: "Annex I Part II(1)"
     level: required
     check: licenses_present
+  # Annex I Part II(1): "covering at the very least the top-level dependencies".
   - id: cra-7
     title: "Dependency graph"
-    section_ref: "III.1"
+    section_ref: "Annex I Part II(1)"
     level: required
     check: dependency_graph
+  # Annex VII(2)(b): the SBOM is part of the technical documentation, which must be kept up to date.
   - id: cra-8
     title: "SBOM timestamp"
-    section_ref: "IV.1"
+    section_ref: "Annex VII(2)(b)"
     level: required
     check: metadata_timestamp
+  # Annex VII(1): the documentation identifies the product with digital elements it describes.
   - id: cra-9
     title: "Root component"
-    section_ref: "IV.2"
+    section_ref: "Annex VII(1)"
     level: required
     check: root_component
+  # Annex I Part II(1)-(2): component inventory in the SBOM; vulnerability status kept and updated separately (e.g. VEX).
   - id: cra-10
     title: "No embedded vulnerability claims"
-    section_ref: "V.1"
+    section_ref: "Annex I Part II(2)"
     level: optional
     check: no_embedded_vulns

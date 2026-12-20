@@ -42,6 +42,7 @@ def test_list_profiles_returns_all():
         "bsi-tr-03183-2@1.1",
         "fsct-v3",
         "openchain-telco",
+        "fda-2025",
     }
     assert expected.issubset(set(profiles))
 
@@ -68,15 +69,9 @@ def test_load_profile_valid():
 
 
 def test_load_profile_unknown_raises():
-    """Loading an unknown profile returns the fallback (ntia-2021) or raises."""
-    # The implementation falls back to ntia-2021 for unknown profiles
-    profile = load_profile("nonexistent-profile-xyz")
-
-    # Should either return the fallback or be empty
-    assert isinstance(profile, dict)
-    # If it falls back to ntia-2021, it should have requirements
-    if profile:
-        assert "requirements" in profile
+    """An unknown profile is an error, never a silent NTIA evaluation."""
+    with pytest.raises(ValueError, match="Unknown compliance profile"):
+        load_profile("nonexistent-profile-xyz")
 
 
 # ---------------------------------------------------------------------------
@@ -217,3 +212,53 @@ def test_short_aliases_resolve_to_current_profiles(alias, target):
     """Project settings store short keys; they must not fall back to NTIA silently."""
     assert resolve_profile(alias) == target
     assert load_profile(alias) == load_profile(target)
+
+
+def test_detached_signature_satisfies_signature_element():
+    from sbombox_core import check_compliance, load
+
+    from .fixtures import CDX_JSON
+
+    sbom = load(CDX_JSON) if isinstance(CDX_JSON, (str, bytes)) else load(json.dumps(CDX_JSON))
+    plain = {r.id: r for r in check_compliance(sbom, "cisa-2026").requirements}
+    signed = {r.id: r for r in check_compliance(sbom, "cisa-2026", detached_signature=True).requirements}
+    changed = [rid for rid in plain if plain[rid].status != signed[rid].status]
+    assert changed, "a signature requirement should flip when a detached signature is verified"
+    assert all(signed[rid].status == "pass" for rid in changed)
+
+
+def test_fda_2025_profile_checks_support_and_assessment():
+    from sbombox_core import check_compliance, load
+    from sbombox_core.compliance import resolve_profile
+
+    assert resolve_profile("fda") == "fda-2025"
+    doc = {
+        "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
+        "metadata": {"timestamp": "2026-11-30T10:00:00Z", "authors": [{"name": "Acme PSIRT"}],
+                     "component": {"type": "device", "name": "infusion-pump", "bom-ref": "root"}},
+        "components": [
+            {"type": "library", "name": "openssl", "version": "3.0.13", "purl": "pkg:generic/openssl@3.0.13",
+             "bom-ref": "openssl", "supplier": {"name": "OpenSSL"},
+             "properties": [{"name": "sbombox:support_level", "value": "actively-maintained"},
+                            {"name": "sbombox:end_of_support", "value": "2026-09-07"}]},
+            {"type": "library", "name": "zlib", "version": "1.3.1", "purl": "pkg:generic/zlib@1.3.1",
+             "bom-ref": "zlib", "supplier": {"name": "zlib"}},
+        ],
+        "dependencies": [{"ref": "root", "dependsOn": ["openssl"]}, {"ref": "openssl", "dependsOn": ["zlib"]}],
+    }
+    sbom = load(json.dumps(doc))
+    results = {r.id: r for r in check_compliance(sbom, "fda").requirements}
+    assert results["fda-9"].status == "partial" and results["fda-9"].affected == 1
+    assert results["fda-10"].status == "partial"
+    assert results["fda-11"].status == "fail"
+    with_vex = {r.id: r for r in check_compliance(sbom, "fda", vex_recorded=True).requirements}
+    assert with_vex["fda-11"].status == "pass"
+
+
+def test_cra_readiness_cites_cra_annex_clauses():
+    profile = load_profile("cra-readiness")
+    refs = {r["id"]: r["section_ref"] for r in profile["requirements"]}
+    assert all(ref.startswith(("Annex I Part II(", "Annex VII(")) for ref in refs.values()), refs
+    # The SBOM obligation itself, and the SBOM as part of the technical documentation.
+    assert refs["cra-1"] == refs["cra-7"] == "Annex I Part II(1)"
+    assert refs["cra-8"] == "Annex VII(2)(b)"

@@ -9,22 +9,14 @@ app = typer.Typer(help="Configuration management.")
 console = Console()
 
 TEMPLATE = """\
-# SBOMBox CLI configuration
-api_url: https://api.sbombox.com
+# SBOMBox settings for this repository.
+# The API URL and tokens are not set here: a repository cannot choose where
+# credentials are sent. Use SBOMBOX_API_URL or api_url in ~/.sbombox/config.yml.
 project_id: ""
+# Format `sbombox generate` writes when --format is not given: cyclonedx or spdx.
 default_format: cyclonedx
 # Anonymous usage data for runs in this repository (see `sbombox config --telemetry status`).
 telemetry: true
-scoring:
-  weights:
-    completeness: 0.2
-    provenance: 0.2
-    licenses: 0.15
-    vulnerabilities: 0.15
-    hashes: 0.1
-    suppliers: 0.1
-    versions: 0.05
-    dependencies: 0.05
 """
 
 @app.command(name="config")
@@ -35,7 +27,7 @@ def config_cmd(
         help="Turn anonymous usage data on or off for this user, or show the current setting.",
     ),
 ) -> None:
-    """Emit or initialize scoring config, or change the usage-data setting."""
+    """Print or write the repository's .sbombox.yml, or change the usage-data setting."""
     if telemetry is not None:
         _telemetry_setting(telemetry.strip().lower())
         return

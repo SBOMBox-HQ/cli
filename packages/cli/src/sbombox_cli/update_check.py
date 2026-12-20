@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -27,6 +28,18 @@ from sbombox_cli import __version__
 _CACHE_FILE = Path.home() / ".sbombox" / "version-check.json"
 _CACHE_SECONDS = 24 * 60 * 60
 _TIMEOUT = 2.0
+
+
+#: The only shape of version the server may announce. Anything else (a
+#: pre-release, a URL, text with escape sequences) is ignored, never printed.
+_PLAIN_VERSION = re.compile(r"^\d{1,4}\.\d{1,4}\.\d{1,4}$")
+
+
+def plain_version(value: Any) -> Optional[str]:
+    """``value`` if it is a plain ``X.Y.Z`` version string, else ``None``."""
+    if isinstance(value, str) and _PLAIN_VERSION.match(value):
+        return value
+    return None
 
 
 def parse_version(value: Optional[str]) -> Optional[Tuple[int, ...]]:
@@ -66,7 +79,7 @@ def _cached_policy(api_url: str) -> Optional[Dict[str, Any]]:
         pass
     policy = fetch_policy(api_url)
     try:
-        _CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _CACHE_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Failures are cached too, so an offline machine is not slowed every run.
         _CACHE_FILE.write_text(json.dumps({"api_url": api_url, "checked_at": time.time(), "policy": policy}))
     except OSError:
@@ -79,8 +92,8 @@ def update_notice(policy: Optional[Dict[str, Any]], current: str = __version__) 
     if not policy:
         return None
     mine = parse_version(current)
-    latest = policy.get("latest_version")
-    minimum = policy.get("min_supported_version")
+    latest = plain_version(policy.get("latest_version"))
+    minimum = plain_version(policy.get("min_supported_version"))
     if mine is None:
         return None
     if minimum and parse_version(minimum) and mine < parse_version(minimum):  # type: ignore[operator]

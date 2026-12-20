@@ -1,0 +1,76 @@
+name: FDA Premarket Cybersecurity (SBOM)
+version: "2025"
+description: >
+  SBOM expectations from the U.S. FDA guidance "Cybersecurity in Medical Devices:
+  Quality System Considerations and Content of Premarket Submissions" (final,
+  2025), section V.A.4: a machine-readable SBOM following the NTIA minimum
+  elements, plus, for each component, its level of support and end-of-support
+  date, and an assessment of known vulnerabilities. Section 524B of the FD&C Act
+  makes the SBOM mandatory for cyber devices.
+  See: https://www.fda.gov/regulatory-information/search-fda-guidance-documents/cybersecurity-medical-devices-quality-system-considerations-and-content-premarket-submissions
+requirements:
+  - id: fda-1
+    title: "Component name"
+    section_ref: "V.A.4.a"
+    level: required
+    check: name_present
+  - id: fda-2
+    title: "Component version"
+    section_ref: "V.A.4.a"
+    level: required
+    check: version_present
+  - id: fda-3
+    title: "Unique identifier (purl or CPE)"
+    section_ref: "V.A.4.a"
+    level: required
+    check: identifier_present
+  - id: fda-4
+    title: "Supplier"
+    section_ref: "V.A.4.a"
+    level: required
+    check: supplier_present
+  - id: fda-5
+    title: "Dependency relationships"
+    section_ref: "V.A.4.a"
+    level: required
+    check: dependency_graph
+  - id: fda-6
+    title: "SBOM author"
+    section_ref: "V.A.4.a"
+    level: required
+    check: sbom_author
+  - id: fda-7
+    title: "SBOM timestamp"
+    section_ref: "V.A.4.a"
+    level: required
+    check: metadata_timestamp
+  - id: fda-8
+    title: "Machine-readable format (CycloneDX or SPDX)"
+    section_ref: "V.A.4"
+    level: required
+    check: format_name
+  - id: fda-9
+    title: "Level of support for each component"
+    section_ref: "V.A.4.b"
+    level: required
+    check: support_level
+  - id: fda-10
+    title: "End-of-support date for each component"
+    section_ref: "V.A.4.b"
+    level: required
+    check: end_of_support
+  - id: fda-11
+    title: "Known vulnerabilities assessed"
+    section_ref: "V.A.4.c"
+    level: required
+    check: vulnerability_assessment
+  - id: fda-12
+    title: "Component hashes"
+    section_ref: "V.A.4"
+    level: optional
+    check: hashes_present
+  - id: fda-13
+    title: "Licences"
+    section_ref: "V.A.4"
+    level: optional
+    check: licenses_present
