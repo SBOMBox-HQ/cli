@@ -184,7 +184,11 @@ def _component_to_cdx(component: Any) -> dict[str, Any]:
     if component.description:
         obj["description"] = component.description
     if component.supplier and component.supplier.name:
-        obj["supplier"] = {"name": component.supplier.name}
+        obj["supplier"] = _org_entity(component.supplier)
+    if component.author:
+        obj["author"] = component.author
+    if component.publisher:
+        obj["publisher"] = component.publisher
     if component.licenses:
         obj["licenses"] = []
         for lc in component.licenses:

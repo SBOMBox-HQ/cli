@@ -1675,7 +1675,7 @@ wheels = [
 
 [[package]]
 name = "sbombox"
-version = "0.1.3"
+version = "0.1.4"
 source = { editable = "packages/cli" }
 dependencies = [
     { name = "httpx" },
@@ -1719,7 +1719,7 @@ provides-extras = ["sigstore", "yocto", "dev"]
 
 [[package]]
 name = "sbombox-core"
-version = "0.1.3"
+version = "0.1.4"
 source = { editable = "packages/core" }
 dependencies = [
     { name = "httpx" },

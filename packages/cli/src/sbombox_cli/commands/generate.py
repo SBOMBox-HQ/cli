@@ -1,5 +1,6 @@
 """Generate SBOMs from source."""
 from __future__ import annotations
+import os
 from pathlib import Path
 import typer
 from rich.console import Console
@@ -18,6 +19,34 @@ def describe_generation(console: Console, result: object) -> None:
             "and versions may be guessed. Commit your lockfile (e.g. package-lock.json, uv.lock, go.sum) "
             "for a complete SBOM."
         )
+    python = getattr(result, "python", None)
+    if python is not None and python.packages:
+        source = f"; {python.from_registry} completed from PyPI" if python.from_registry else ""
+        console.print(
+            f"Python packages: {python.packages}, with licence {python.with_license}, "
+            f"supplier {python.with_supplier}, SHA-256 {python.with_hash}{source}."
+        )
+        if python.registry_error:
+            console.print(f"[yellow]PyPI lookups stopped:[/yellow] {python.registry_error}")
+    completion = getattr(result, "completion", None)
+    if completion is None:
+        return
+    if completion.root:
+        console.print(f"Root component: {completion.root}.")
+    if completion.packages:
+        source = f"; {completion.from_registry} completed from registries" if completion.from_registry else ""
+        console.print(
+            f"Packages: {completion.packages}, with licence {completion.with_license}, "
+            f"supplier {completion.with_supplier}, SHA-256 or stronger {completion.with_hash}{source}."
+        )
+    if completion.registry_error:
+        console.print(f"[yellow]Registry lookups stopped:[/yellow] {completion.registry_error}")
+    if completion.throttled:
+        console.print(f"[yellow]Rate-limited, some lookups skipped:[/yellow] {', '.join(completion.throttled)}")
+
+
+#: Set to 1 to keep ``sbombox generate`` from asking public registries for licences and suppliers.
+NO_ENRICH_ENV = "SBOMBOX_NO_ENRICH"
 
 
 #: Short format names accepted on the command line mapped onto the versioned
@@ -46,6 +75,13 @@ def generate(
     ),
     platform: str = typer.Option(
         None, "--platform", help="With --image: platform of a multi-platform image, e.g. linux/arm64."
+    ),
+    no_enrich: bool = typer.Option(
+        False, "--no-enrich",
+        help=(
+            "Use only local files: do not ask public registries (PyPI, deps.dev, RubyGems, NuGet, "
+            f"Maven Central and others) for licences, suppliers and hashes. Also {NO_ENRICH_ENV}=1."
+        ),
     ),
 ) -> None:
     """Detect ecosystem and generate an SBOM, for a directory or a container image."""
@@ -77,13 +113,13 @@ def generate(
         return
 
     root = (directory or Path(".")).resolve()
+    # An unrecognised project (["generic"]) is scanned by cdxgen or syft; generation
+    # fails with a clear message only if they find no packages.
     ecosystems = detect_ecosystem(root)
-    if ecosystems == ["generic"]:
-        console.print(f"[red]Could not detect project ecosystem[/red] in {root}: no supported manifest or lockfile.")
-        raise typer.Exit(code=4)
     try:
         spec_format = _spec_format(format)
-        result = generate_with_report(root, ecosystems, spec_format)
+        enrich = not (no_enrich or os.environ.get(NO_ENRICH_ENV, "").strip() not in ("", "0", "false"))
+        result = generate_with_report(root, ecosystems, spec_format, enrich=enrich)
         output.write_text(serialize_sbom(result.sbom, spec_format))
     except Exception as exc:
         console.print(f"[red]Generation failed:[/red] {exc}")

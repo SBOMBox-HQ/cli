@@ -34,6 +34,8 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
+from sbombox_core.generate.complete import CompletionDetails, complete_sbom
+from sbombox_core.generate.python import PythonDetails, UvProject, complete_python_sbom, find_uv_project
 from sbombox_core.model.sbom import Sbom
 
 __all__ = [
@@ -76,6 +78,12 @@ LOCKFILES: dict[str, tuple[str, ...]] = {
     "composer": ("composer.lock",),
     # NuGet writes one lockfile per project, usually below the solution.
     "nuget": ("packages.lock.json",),
+    "pub": ("pubspec.lock",),
+    "swift": ("Package.resolved",),
+    "cocoapods": ("Podfile.lock",),
+    "hex": ("mix.lock", "rebar.lock"),
+    "conan": ("conan.lock",),
+    "haskell": ("stack.yaml.lock", "cabal.project.freeze"),
 }
 #: Ecosystems whose lockfiles sit next to each project rather than at the root.
 NESTED_LOCKFILES = {"nuget"}
@@ -94,6 +102,10 @@ class GenerationResult:
     generator: str
     ecosystems: list[str]
     missing_lockfiles: list[str] = field(default_factory=list)
+    #: For Python projects: what the lockfile and package metadata added.
+    python: PythonDetails | None = None
+    #: For other ecosystems: what lockfiles, manifests and registries added.
+    completion: CompletionDetails | None = None
 
 
 def plan_generators(ecosystems: list[str], path: str | Path | None = None) -> list[str]:
@@ -129,11 +141,17 @@ def plan_generators(ecosystems: list[str], path: str | Path | None = None) -> li
 
 
 def _builtin_candidates(ecosystems: list[str], path: Path) -> list[str]:
-    """Built-in package-manager generators whose lockfile is in ``path``."""
+    """Built-in package-manager generators whose lockfile is in ``path``.
+
+    ``uv export`` also runs for a member of a uv workspace, whose ``uv.lock``
+    is at the workspace root.
+    """
     names: list[str] = []
     for eco in ecosystems:
         for name in BUILTIN_GENERATORS.get(eco, ()):
-            if any((path / lock).is_file() for lock in GENERATORS[name]["lockfiles"]):
+            if any((path / lock).is_file() for lock in GENERATORS[name]["lockfiles"]) or (
+                name == "uv-cyclonedx" and find_uv_project(path) is not None
+            ):
                 names.append(name)
     return names
 
@@ -147,6 +165,8 @@ def missing_lockfiles(path: str | Path, ecosystems: list[str]) -> list[str]:
 def _has_lockfile(root: Path, eco: str) -> bool:
     names = LOCKFILES[eco]
     if any((root / name).is_file() for name in names):
+        return True
+    if eco == "pypi" and find_uv_project(root) is not None:
         return True
     if eco not in NESTED_LOCKFILES:
         return False
@@ -170,7 +190,9 @@ def generate(
         ecosystems: Ecosystem(s) to scan - ``"auto"`` detects from lock files
             and manifests, or a list like ``["npm", "pypi"]``.
         fmt: Output format - ``"cyclonedx-1.6"``, ``"cyclonedx-1.7"``, ``"spdx-2.3"``.
-        enrich: Whether to enrich components with registry data.
+        enrich: Whether to ask public registries (PyPI, deps.dev and each
+            ecosystem's registry) for licences, suppliers and hashes that
+            local files do not give.
 
     Returns:
         The generated :class:`Sbom`.
@@ -178,15 +200,25 @@ def generate(
     Raises:
         RuntimeError: if no suitable generator is found.
     """
-    return generate_with_report(path, ecosystems, fmt).sbom
+    return generate_with_report(path, ecosystems, fmt, enrich=enrich).sbom
 
 
 def generate_with_report(
     path: str | Path = ".",
     ecosystems: str | list[str] = "auto",
     fmt: str = "cyclonedx-1.6",
+    enrich: bool = False,
 ) -> GenerationResult:
-    """Like :func:`generate`, also saying which generator ran and which lockfiles are missing."""
+    """Like :func:`generate`, also saying which generator ran and which lockfiles are missing.
+
+    The result is completed from the project's lockfiles and manifests (see
+    :mod:`sbombox_core.generate.complete` and, for Python,
+    :mod:`sbombox_core.generate.python`); ``enrich`` lets those steps ask
+    public registries for what the local files do not say.
+
+    A project whose ecosystem is not recognised (``["generic"]``) is scanned by
+    the universal generators; finding no packages there is an error.
+    """
     project_path = Path(path).resolve()
 
     if ecosystems == "auto":
@@ -210,11 +242,24 @@ def generate_with_report(
         except RuntimeError as exc:
             errors.append(str(exc))
             continue
+        if ecosystems == ["generic"]:
+            if not sbom.components:
+                raise RuntimeError(
+                    f"No packages found in {project_path}: no supported manifest or lockfile, "
+                    f"and {generator.get('label', generator['command'])} found none."
+                )
+            found = _purl_types(sbom) or ecosystems
+        else:
+            found = ecosystems
+        completion = complete_sbom(sbom, project_path, found, registry=enrich)
+        python = complete_python_sbom(sbom, project_path, registry=enrich) if "pypi" in ecosystems else None
         return GenerationResult(
             sbom=sbom,
             generator=generator.get("label", generator["command"]),
-            ecosystems=ecosystems,
+            ecosystems=found,
             missing_lockfiles=missing_lockfiles(project_path, ecosystems),
+            python=python,
+            completion=completion,
         )
 
     if errors:
@@ -223,6 +268,26 @@ def generate_with_report(
     if ecosystems == ["nuget"]:
         hint = "Install the CycloneDX .NET tool with: dotnet tool install --global CycloneDX"
     raise RuntimeError(f"No SBOM generator found for ecosystems {ecosystems}. {hint}")
+
+
+#: purl types as the ecosystem names used here.
+_PURL_ECOSYSTEMS = {"pypi": "pypi", "npm": "npm", "cargo": "cargo", "golang": "golang", "gem": "gem",
+                    "maven": "maven", "composer": "composer", "nuget": "nuget", "pub": "pub",
+                    "swift": "swift", "cocoapods": "cocoapods", "hex": "hex", "conan": "conan",
+                    "hackage": "haskell"}
+
+
+def _purl_types(sbom: Sbom) -> list[str]:
+    """Ecosystems of the packages a universal generator found."""
+    from sbombox_core.util.purl import parse_purl
+
+    found: list[str] = []
+    for component in sbom.components:
+        parsed = parse_purl(component.purl) if component.purl else None
+        eco = _PURL_ECOSYSTEMS.get(parsed.type) if parsed is not None else None
+        if eco and eco not in found:
+            found.append(eco)
+    return found
 
 
 def detect_ecosystem(path: str | Path = ".") -> list[str]:
@@ -260,8 +325,25 @@ def detect_ecosystem(path: str | Path = ".") -> list[str]:
         "pom.xml": "maven",
         "build.gradle": "maven",
         "build.gradle.kts": "maven",
+        "gradle.lockfile": "maven",
         "composer.lock": "composer",
         "composer.json": "composer",
+        "pubspec.lock": "pub",
+        "pubspec.yaml": "pub",
+        "Package.resolved": "swift",
+        "Package.swift": "swift",
+        "Podfile.lock": "cocoapods",
+        "Podfile": "cocoapods",
+        "mix.lock": "hex",
+        "mix.exs": "hex",
+        "rebar.lock": "hex",
+        "rebar.config": "hex",
+        "conan.lock": "conan",
+        "conanfile.txt": "conan",
+        "conanfile.py": "conan",
+        "stack.yaml.lock": "haskell",
+        "cabal.project.freeze": "haskell",
+        "stack.yaml": "haskell",
     }
 
     for filename, eco in indicators.items():
@@ -530,7 +612,8 @@ def _python_args(project_path: Path, workdir: Path) -> list[str]:
     requirements = project_path / "requirements.txt"
     if not requirements.is_file():
         requirements = workdir / "requirements.txt"
-        lines = _uv_export(project_path, requirements) if (project_path / "uv.lock").is_file() else None
+        uv = find_uv_project(project_path)
+        lines = _uv_export(uv, requirements) if uv is not None else None
         if lines is None:
             if not pyproject.is_file():
                 raise RuntimeError(
@@ -542,17 +625,21 @@ def _python_args(project_path: Path, workdir: Path) -> list[str]:
     return ["requirements", *root, "--sv", "{version}", "-o", "{output}", str(requirements)]
 
 
-def _uv_export(project_path: Path, target: Path) -> list[str] | None:
-    """Export uv.lock to a pinned requirements file; ``None`` if that fails."""
-    if not _is_available("uv", project_path):
+def _uv_export(uv: UvProject, target: Path) -> list[str] | None:
+    """Export uv.lock to a pinned requirements file (with hashes); ``None`` if that fails."""
+    if not _is_available("uv", uv.root):
         return None
-    base = ["export", "--frozen", "--no-hashes", "--no-header", "--format", "requirements-txt"]
+    base = ["export", "--frozen", "--no-dev", "--no-header", "--format", "requirements-txt"]
     # --all-packages covers every member of a uv workspace (exporting only the
     # root of a workspace yields an empty list). Older uv lacks these flags, so
-    # fall back to the single-project form.
-    for flags in (["--all-packages", "--no-emit-workspace"], ["--no-emit-project"]):
+    # fall back to the single-project form. A workspace member is exported on
+    # its own, with the members it depends on.
+    choices = [["--package", uv.package, "--no-emit-workspace"]] if uv.package else [
+        ["--all-packages", "--no-emit-workspace"], ["--no-emit-project"],
+    ]
+    for flags in choices:
         try:
-            _run_tool("uv", [*base, *flags, "-o", str(target)], project_path=project_path, cwd=project_path,
+            _run_tool("uv", [*base, *flags, "-o", str(target)], project_path=uv.root, cwd=uv.root,
                       capture_output=True, check=True, timeout=120)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
             continue
@@ -599,6 +686,14 @@ def _run_generator(
             args_template = [a if a != CARGO_OUTPUT_NAME else cargo_name for a in generator.get("args", [])]
         else:
             args_template = generator.get("args", [])
+        cwd = project_path
+        if command == "uv" and (uv := find_uv_project(project_path)) is not None and uv.package:
+            # A uv workspace member: export it (and the members it uses) from the workspace root.
+            cwd = uv.root
+            args_template = [
+                part for a in args_template
+                for part in (["--package", uv.package] if a == "--all-packages" else [a])
+            ]
 
         subs = {
             "{version}": _cyclonedx_version(fmt),
@@ -615,7 +710,7 @@ def _run_generator(
 
         label = generator.get("label", command)
         try:
-            proc = _run_tool(command, args, project_path=project_path, cwd=project_path,
+            proc = _run_tool(command, args, project_path=project_path, cwd=cwd,
                              capture_output=True, check=True, timeout=300)
             if generator.get("stdout"):
                 # Built-in commands such as `npm sbom` only print the document.

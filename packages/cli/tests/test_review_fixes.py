@@ -72,7 +72,7 @@ def test_default_format_comes_from_repo_config(tmp_path: Path, monkeypatch: pyte
     (tmp_path / ".sbombox.yml").write_text("default_format: spdx\n")
     seen: dict[str, str] = {}
 
-    def generate(root: Path, ecosystems: list[str], fmt: str) -> Any:
+    def generate(root: Path, ecosystems: list[str], fmt: str, **_: Any) -> Any:
         seen["fmt"] = fmt
         raise RuntimeError("stop")
 
@@ -162,3 +162,85 @@ def test_check_rejects_an_unknown_profile(tmp_path: Path) -> None:
     result = CliRunner().invoke(app, ["check", "--profile", "cra-2099"])
     assert result.exit_code == 2
     assert "Unknown profile" in result.output
+
+
+# -- generate: PyPI lookups for Python metadata ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("args", "env", "expected"),
+    [([], None, True), (["--no-enrich"], None, False), ([], "1", False), ([], "0", True)],
+)
+def test_generate_asks_pypi_unless_told_not_to(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, args: list[str], env: str | None, expected: bool
+) -> None:
+    (tmp_path / "requirements.txt").write_text("requests==2.32.3\n")
+    if env is None:
+        monkeypatch.delenv("SBOMBOX_NO_ENRICH", raising=False)
+    else:
+        monkeypatch.setenv("SBOMBOX_NO_ENRICH", env)
+    seen: dict[str, Any] = {}
+
+    def generate(root: Path, ecosystems: list[str], fmt: str, enrich: bool = False) -> Any:
+        seen["enrich"] = enrich
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr("sbombox_core.generate.generate_with_report", generate)
+    CliRunner().invoke(app, ["generate", *args])
+    assert seen["enrich"] is expected
+
+
+def test_generate_reports_what_python_metadata_added(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from sbombox_core import load
+    from sbombox_core.generate import GenerationResult
+    from sbombox_core.generate.python import PythonDetails
+
+    (tmp_path / "requirements.txt").write_text("requests==2.32.3\n")
+    sbom = load(json.dumps({"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": []}))
+    details = PythonDetails(packages=3, with_hash=3, with_license=2, with_supplier=3, from_registry=1,
+                            registry_error="PyPI unreachable: timed out")
+    monkeypatch.setattr(
+        "sbombox_core.generate.generate_with_report",
+        lambda root, eco, fmt, **_: GenerationResult(sbom=sbom, generator="t", ecosystems=eco, python=details),
+    )
+    result = CliRunner().invoke(app, ["generate", "--no-enrich"])
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.output.split())
+    assert "Python packages: 3, with licence 2, supplier 3, SHA-256 3; 1 completed from PyPI." in output
+    assert "PyPI lookups stopped" in result.output
+
+
+def test_generate_reports_what_completion_added(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from sbombox_core import load
+    from sbombox_core.generate import GenerationResult
+    from sbombox_core.generate.complete import CompletionDetails
+
+    (tmp_path / "Cargo.lock").write_text("version = 3\n")
+    sbom = load(json.dumps({"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": []}))
+    details = CompletionDetails(packages=4, with_hash=4, with_license=3, with_supplier=2, from_registry=2,
+                                root="demo 0.1.0 (from Cargo.toml)", registry_error="registry unreachable: timed out",
+                                throttled=["api.github.com"])
+    monkeypatch.setattr(
+        "sbombox_core.generate.generate_with_report",
+        lambda root, eco, fmt, **_: GenerationResult(sbom=sbom, generator="syft", ecosystems=eco, completion=details),
+    )
+    result = CliRunner().invoke(app, ["generate"])
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.output.split())
+    assert "Root component: demo 0.1.0 (from Cargo.toml)." in output
+    assert "Packages: 4, with licence 3, supplier 2, SHA-256 or stronger 4; 2 completed from registries." in output
+    assert "Registry lookups stopped" in output and "api.github.com" in output
+
+
+def test_unrecognised_project_is_handed_to_the_generators(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    seen: dict[str, Any] = {}
+
+    def generate(root: Path, ecosystems: list[str], fmt: str, **_: Any) -> Any:
+        seen["ecosystems"] = ecosystems
+        raise RuntimeError(f"No packages found in {root}: no supported manifest or lockfile, and syft found none.")
+
+    monkeypatch.setattr("sbombox_core.generate.generate_with_report", generate)
+    result = CliRunner().invoke(app, ["generate"])
+    assert seen["ecosystems"] == ["generic"]
+    assert result.exit_code == 4 and "No packages found" in result.output
+    assert "Could not detect" not in result.output

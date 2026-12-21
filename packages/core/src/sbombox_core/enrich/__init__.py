@@ -24,6 +24,7 @@ from urllib.parse import quote
 
 import httpx
 
+from sbombox_core.enrich.pypi_metadata import apply_metadata, metadata_from_pypi_json, sdist_sha256
 from sbombox_core.model.common import Hash, LicenseChoice, Supplier
 from sbombox_core.model.component import Component
 from sbombox_core.util.purl import parse_purl
@@ -132,19 +133,12 @@ def _enrich_pypi(component: Component, parsed: Any, client: Any = None) -> Compo
         if not component.description and info.get("summary"):
             component.description = info["summary"]
 
-        if component.supplier is None:
-            author = info.get("author") or info.get("author_email")
-            if author:
-                component.supplier = Supplier(name=author)
-
-        if not component.licenses and info.get("license"):
-            component.licenses = [LicenseChoice(expression=info["license"])]
+        apply_metadata(component, metadata_from_pypi_json(info))
 
         if not component.hashes:
-            for f in data.get("urls", []):
-                digest = f.get("digests", {}).get("sha256")
-                if digest:
-                    component.hashes.append(Hash(alg="SHA-256", content=digest))
+            digest = sdist_sha256(data.get("urls") or [])
+            if digest is not None:
+                component.hashes.append(digest)
     except Exception as exc:
         _log.warning("PyPI enrichment failed for %s: %s", component.name, exc)
     finally:

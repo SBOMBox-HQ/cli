@@ -92,7 +92,8 @@ jobs:
           name: release-extras
           path: release/
 
-  # No id-token: installs and runs the built CLI and a downloaded generator.
+  # No id-token and no secrets: installs and runs the built CLI, which reads
+  # uv.lock (`uv export`) and PyPI's public JSON API.
   verify:
     needs: build
     runs-on: ubuntu-latest
@@ -114,13 +115,22 @@ jobs:
           uv tool install --find-links dist sbombox
           sbombox --version
       - name: SBOM of the release, made by the release
+        env:
+          # The locked runtime tree, from uv.lock via `uv export`: fail rather
+          # than fall back to a directory scan. packages/cli is a workspace
+          # member, so the root is sbombox and sbombox-core is a component.
+          # Licences and suppliers come from PyPI's JSON API.
+          SBOMBOX_GENERATOR: uv-cyclonedx
         run: |
-          # Only the generator, from the checked-in installer (syft is
-          # checked against the SHA-256 written in it).
-          SBOMBOX_SKIP_CLI=1 SBOMBOX_NO_MODIFY_PATH=1 sh scripts/install.sh
           mkdir -p release-sbom
-          sbombox generate --dir packages/cli --output release-sbom/sbombox-cli.cdx.json
-          sbombox score release-sbom/sbombox-cli.cdx.json --format detailed
+          sbom=release-sbom/sbombox-cli.cdx.json
+          sbombox generate --dir packages/cli --output "$sbom"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' packages/cli/pyproject.toml | head -1)
+          jq -e --arg v "$version" '.metadata.component.name == "sbombox" and .metadata.component.version == $v' \
+            "$sbom" >/dev/null || { echo "::error::Release SBOM root is not sbombox $version"; exit 1; }
+          jq -e --arg v "$version" '[.components[] | select(.name == "sbombox-core" and .version == $v)] | length == 1' \
+            "$sbom" >/dev/null || { echo "::error::Release SBOM does not list sbombox-core $version"; exit 1; }
+          sbombox score "$sbom" --format detailed --fail-under 8
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-sbom

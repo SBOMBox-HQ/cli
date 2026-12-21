@@ -137,7 +137,7 @@ class TestRepoApiUrlConflict:
         sbom = load(json.dumps({"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
                                 "components": [{"type": "library", "name": "requests", "version": "2.32.3"}]}))
         monkeypatch.setattr("sbombox_core.generate.generate_with_report",
-                            lambda root, eco, fmt: GenerationResult(sbom=sbom, generator="test", ecosystems=eco))
+                            lambda root, eco, fmt, **_: GenerationResult(sbom=sbom, generator="test", ecosystems=eco))
         result = CliRunner().invoke(app, ["generate", "-o", "out.json"])
         assert result.exit_code == 0, result.output
         assert (tmp_path / "out.json").is_file()
