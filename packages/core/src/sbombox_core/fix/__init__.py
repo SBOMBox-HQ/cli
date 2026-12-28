@@ -14,7 +14,10 @@ Available rules:
 Usage::
 
     from sbombox_core import fix
-    fixed, changes = fix(sbom, rules=["add-timestamp", "normalize-licenses"])
+    result = fix(sbom, rules=["add-timestamp", "normalize-licenses"])
+
+To repair a file, use :func:`sbombox_core.fix.document.fix_document`: it keeps
+everything in the document that the fixes do not touch.
 """
 
 from __future__ import annotations
@@ -46,7 +49,12 @@ def fix(
     Returns:
         A :class:`FixResult` with the fixed SBOM and a list of changes.
     """
-    result = sbom.model_copy(deep=True)
+    result, changes = run_rules(sbom.model_copy(deep=True), rules)
+    return FixResult(sbom=result, changes=changes)
+
+
+def run_rules(result: Sbom, rules: list[str] | None = None) -> tuple[Sbom, list[FixChange]]:
+    """Run *rules* on *result* itself. :func:`fix` works on a copy."""
     changes: list[FixChange] = []
 
     selected = rules or list(AVAILABLE_RULES.keys())
@@ -55,7 +63,6 @@ def fix(
         rule_fn = AVAILABLE_RULES.get(rule_name)
         if rule_fn is None:
             continue
-        before_count = _count_modifiable(result)
         result, affected = rule_fn(result)
         if affected > 0:
             changes.append(
@@ -66,11 +73,7 @@ def fix(
                 )
             )
 
-    return FixResult(sbom=result, changes=changes)
-
-
-def _count_modifiable(sbom: Sbom) -> int:
-    return len(sbom.components)
+    return result, changes
 
 
 # --------------------------------------------------------- fix rules

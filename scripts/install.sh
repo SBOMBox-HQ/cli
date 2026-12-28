@@ -99,7 +99,7 @@ fetch() { # fetch URL FILE
     wget -q -O "$2" "$1"
   elif need python3; then
     # Slim container images (e.g. python:3.12-slim) have neither curl nor wget.
-    python3 -c 'import sys, urllib.request
+    python3 -I -c 'import sys, urllib.request
 with urllib.request.urlopen(sys.argv[1], timeout=60) as r, open(sys.argv[2], "wb") as f:
     f.write(r.read())' "$1" "$2"
   else
@@ -311,7 +311,10 @@ npm_has_sbom() { # npm 9.5+ ships `npm sbom`, which sbombox prefers anyway
 install_cyclonedx_py() {
   if need cyclonedx-py; then say "cyclonedx-py already installed"; return 0; fi
   say "installing cyclonedx-py"
-  uv tool install --quiet "cyclonedx-bom==$CYCLONEDX_PY_VERSION" || warn "could not install cyclonedx-py"
+  # --force: uv may already hold it from an earlier install with another
+  # UV_TOOL_BIN_DIR (a second use of the Action in one job), and without
+  # --force it would not link it into this bin directory.
+  uv tool install --quiet --force "cyclonedx-bom==$CYCLONEDX_PY_VERSION" || warn "could not install cyclonedx-py"
 }
 
 install_cyclonedx_dotnet() { # install_cyclonedx_dotnet REQUIRED(0|1)

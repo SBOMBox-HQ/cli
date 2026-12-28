@@ -7,8 +7,9 @@ Settings come from three places, each trusted for different things:
 * **The user's own config**, ``~/.sbombox/config.yml``, may set ``api_url``
   (for a self-hosted SBOMBox). Only the user can write this file.
 * **The repository's** ``.sbombox.yml`` may set ``project_id``,
-  ``default_format`` and ``telemetry: false``. It is part of the checkout, so
-  anyone who can open a pull request controls it: it can never choose the
+  ``default_format``, ``private_packages``, ``licenses``, ``ignore_vulnerabilities``, ``telemetry: false``, and what an
+  SBOM says about itself: ``author``, ``supplier`` and ``sbom_license``
+  (``SBOMBOX_AUTHOR`` and so on override them). It is part of the checkout, so anyone who can open a pull request controls it: it can never choose the
   server credentials are sent to, nor supply a token. A ``token`` there is
   ignored with a warning. An ``api_url`` there is ignored when it matches the
   API in effect; when it differs the CLI stops (exit 2) before sending
@@ -21,26 +22,32 @@ machine (``localhost``, ``127.0.0.1``, ``::1``), for local development.
 from __future__ import annotations
 
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 from urllib.parse import urlsplit
 
 from ruamel.yaml import YAML
+from ruamel.yaml.error import YAMLError
+
+if TYPE_CHECKING:
+    from sbombox_core.generate.document import DocumentInfo
 
 _DEFAULT_API_URL = "https://api.sbombox.com"
 _CONFIG_FILENAME = ".sbombox.yml"
 _USER_CONFIG_FILENAME = "config.yml"
 
 #: Output formats ``default_format`` may name.
-_FORMATS = ("cyclonedx", "spdx")
+FORMATS = ("cyclonedx", "cyclonedx-1.5", "cyclonedx-1.6", "cyclonedx-1.7", "spdx", "spdx-2.3", "spdx-3.0")
 
 # Environment-variable names -------------------------------------------------
 
 _ENV_TOKEN = "SBOMBOX_TOKEN"
 _ENV_PROJECT = "SBOMBOX_PROJECT"
 _ENV_API_URL = "SBOMBOX_API_URL"
+_ENV_PRIVATE_PACKAGES = "SBOMBOX_PRIVATE_PACKAGES"
 
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _warned: set[str] = set()
@@ -198,8 +205,8 @@ class CliConfig:
 
         project_id = os.environ.get(_ENV_PROJECT) or raw.get("project_id") or None
         default_format = str(raw.get("default_format") or "cyclonedx").strip().lower()
-        if default_format.split("-")[0] not in _FORMATS:
-            _warn_once(f"ignoring default_format {default_format!r} in {_CONFIG_FILENAME}; use cyclonedx or spdx.")
+        if default_format not in FORMATS:
+            _warn_once(f"ignoring default_format {default_format!r} in {_CONFIG_FILENAME}; use {', '.join(FORMATS)}.")
             default_format = "cyclonedx"
 
         token: Optional[str] = os.environ.get(_ENV_TOKEN) or None
@@ -220,6 +227,105 @@ class CliConfig:
             api_url_conflict=api_url_conflict,
             _raw=raw,
         )
+
+
+def private_packages(*directories: Path) -> list[str]:
+    """Name patterns of packages ``generate`` must never look up.
+
+    They come from ``SBOMBOX_PRIVATE_PACKAGES`` and from ``private_packages``
+    in the ``.sbombox.yml`` of each directory and of its parents up to the
+    root of the Git repository. Every list counts: a pattern can only stop a
+    name from being sent. For the same reason a list that cannot be read is a
+    :class:`ConfigError`, not a warning.
+    """
+    patterns = [p for p in re.split(r"[,\s]+", os.environ.get(_ENV_PRIVATE_PACKAGES, "")) if p]
+    for path in dict.fromkeys(p / _CONFIG_FILENAME for d in directories for p in _up_to_repository(d.resolve())):
+        try:
+            value = _load_yaml(path).get("private_packages")
+        except (YAMLError, OSError, UnicodeDecodeError) as exc:
+            raise ConfigError(
+                f"{path} could not be read, so its private_packages are unknown and nothing was looked up. "
+                "Put names that start with @ or * in quotes, for example \"@acme/*\"."
+            ) from exc
+        names = [value] if isinstance(value, str) else [] if value is None else value
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            raise ConfigError(f"private_packages in {path} must be a list of names, for example [\"@acme/*\"].")
+        patterns += [n for n in names if n.strip()]
+    return list(dict.fromkeys(patterns))
+
+
+def ignored_vulnerabilities(*directories: Path) -> list[str]:
+    """The ids ``scan`` leaves out: ``ignore_vulnerabilities`` in the nearest ``.sbombox.yml`` that has it."""
+    for path in dict.fromkeys(p / _CONFIG_FILENAME for d in directories for p in _up_to_repository(d.resolve())):
+        try:
+            value = _load_yaml(path).get("ignore_vulnerabilities")
+        except (YAMLError, OSError, UnicodeDecodeError) as exc:
+            raise ConfigError(f"{path} could not be read: {exc}") from exc
+        if value is None:
+            continue
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise ConfigError(f"ignore_vulnerabilities in {path} must be a list of ids, for example [CVE-2024-1234].")
+        return value
+    return []
+
+
+def stated_licenses(*directories: Path) -> Dict[str, str]:
+    """The licences the user knows: ``licenses`` in every ``.sbombox.yml`` that applies, the nearest first."""
+    found: Dict[str, str] = {}
+    for path in dict.fromkeys(p / _CONFIG_FILENAME for d in directories for p in _up_to_repository(d.resolve())):
+        try:
+            value = _load_yaml(path).get("licenses")
+        except (YAMLError, OSError, UnicodeDecodeError) as exc:
+            raise ConfigError(f"{path} could not be read: {exc}") from exc
+        if value is None:
+            continue
+        if not isinstance(value, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) and v.strip() and v.isprintable() for k, v in value.items()
+        ):
+            raise ConfigError(f"licenses in {path} must give a licence for each package, for example acme-ui: MIT.")
+        for name, licence in value.items():
+            found.setdefault(name, licence.strip())
+    return found
+
+
+def document_info(*directories: Path) -> DocumentInfo:
+    """What to write in an SBOM about the SBOM: its author, the software's supplier and the file's licence.
+
+    An environment variable wins; then the first ``.sbombox.yml`` that has the
+    key, looking in each directory and its parents up to the repository's root.
+    """
+    from sbombox_core.generate.document import DocumentInfo
+    from sbombox_core.util.licenses import is_valid_spdx_license
+
+    configs = []
+    for path in dict.fromkeys(p / _CONFIG_FILENAME for d in directories for p in _up_to_repository(d.resolve())):
+        try:
+            configs.append(_load_yaml(path))
+        except (YAMLError, OSError, UnicodeDecodeError) as exc:
+            raise ConfigError(f"{path} could not be read: {exc}") from exc
+    found: Dict[str, Optional[str]] = {}
+    for key in ("author", "supplier", "sbom_license"):
+        value = os.environ.get(f"SBOMBOX_{key.upper()}", "").strip() or next((c[key] for c in configs if c.get(key)), None)
+        if value is not None and (not isinstance(value, str) or not value.isprintable() or len(value) > 200):
+            raise ConfigError(f"{key} must be one line of text, for example {key}: {_EXAMPLES[key]}")
+        found[key] = value.strip() if value else None
+    licence = found["sbom_license"]
+    if licence and not is_valid_spdx_license(licence):
+        raise ConfigError(f"sbom_license {licence!r} is not an SPDX licence. Example: {_EXAMPLES['sbom_license']}")
+    return DocumentInfo(**found)
+
+
+_EXAMPLES = {"author": "Acme Ltd", "supplier": "Acme Ltd", "sbom_license": "CC0-1.0"}
+
+
+def _up_to_repository(directory: Path) -> list[Path]:
+    """``directory`` and its parents up to the repository's root; only itself outside a repository."""
+    found: list[Path] = []
+    for path in (directory, *directory.parents):
+        found.append(path)
+        if (path / ".git").exists():
+            return found
+    return [directory]
 
 
 def load_config(config_path: Optional[Path] = None) -> CliConfig:

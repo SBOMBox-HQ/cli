@@ -181,8 +181,9 @@ def test_generate_asks_pypi_unless_told_not_to(
         monkeypatch.setenv("SBOMBOX_NO_ENRICH", env)
     seen: dict[str, Any] = {}
 
-    def generate(root: Path, ecosystems: list[str], fmt: str, enrich: bool = False) -> Any:
+    def generate(root: Path, ecosystems: list[str], fmt: str, enrich: bool = False, cache: Any = None, **_: Any) -> Any:
         seen["enrich"] = enrich
+        assert enrich or cache is None  # without lookups the cache is not opened
         raise RuntimeError("stop")
 
     monkeypatch.setattr("sbombox_core.generate.generate_with_report", generate)
@@ -230,6 +231,89 @@ def test_generate_reports_what_completion_added(monkeypatch: pytest.MonkeyPatch,
     assert "Root component: demo 0.1.0 (from Cargo.toml)." in output
     assert "Packages: 4, with licence 3, supplier 2, SHA-256 or stronger 4; 2 completed from registries." in output
     assert "Registry lookups stopped" in output and "api.github.com" in output
+
+
+def test_generate_reports_the_cache_and_rate_limits(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from sbombox_core import load
+    from sbombox_core.generate import GenerationResult
+    from sbombox_core.generate.complete import CompletionDetails
+    from sbombox_core.generate.python import PythonDetails
+
+    (tmp_path / "uv.lock").write_text("version = 1\n")
+    sbom = load(json.dumps({"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": []}))
+    result = GenerationResult(
+        sbom=sbom, generator="t", ecosystems=["pypi", "npm"],
+        python=PythonDetails(from_cache=2, slowed=["pypi.org"], mismatched=["billing 1.0.0"]),
+        completion=CompletionDetails(from_cache=3, slowed=["registry.npmjs.org"], throttled=["hex.pm"]),
+    )
+    monkeypatch.setattr("sbombox_core.generate.generate_with_report", lambda *_, **__: result)
+    output = " ".join(CliRunner().invoke(app, ["generate"]).output.split())
+    assert "Lookups answered from the local cache: 5." in output
+    assert "Registry answers not used: they are for a different file" in output and "billing 1.0.0." in output
+    assert "Rate-limited, answered after a wait: pypi.org, registry.npmjs.org" in output
+    assert "Rate-limited, some lookups skipped: hex.pm" in output
+
+
+def test_generate_says_when_the_chosen_cache_folder_is_not_used(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from sbombox_core import load
+    from sbombox_core.generate import GenerationResult
+
+    (tmp_path / "Cargo.lock").write_text("version = 3\n")
+    (tmp_path / "file").write_text("")
+    sbom = load(json.dumps({"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": []}))
+
+    def generate(root: Path, ecosystems: list[str], fmt: str, *, enrich: bool, cache: Any, **_: Any) -> Any:
+        cache.get("anything")
+        return GenerationResult(sbom=sbom, generator="t", ecosystems=ecosystems)
+
+    monkeypatch.setattr("sbombox_core.generate.generate_with_report", generate)
+    monkeypatch.setenv("SBOMBOX_CACHE_DIR", str(tmp_path / "file" / "cache"))
+    result = CliRunner().invoke(app, ["generate"])
+    assert result.exit_code == 0 and "Lookup cache not used: cannot create" in " ".join(result.output.split())
+
+
+def test_generate_says_why_a_builtin_command_and_a_graph_were_not_used(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from sbombox_core import load
+    from sbombox_core.generate import GenerationResult
+    from sbombox_core.generate.complete import CompletionDetails
+
+    (tmp_path / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n")
+    sbom = load(json.dumps({"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": []}))
+    why = "pnpm sbom was not used: it needs pnpm 11.1 or later, and package.json pins pnpm 10.33.4."
+    details = CompletionDetails(graph_problems=["pnpm-lock.yaml has no entry for [red]b@2[/red], required by a@1"])
+    monkeypatch.setattr(
+        "sbombox_core.generate.generate_with_report",
+        lambda root, eco, fmt, **_: GenerationResult(
+            sbom=sbom, generator="syft", ecosystems=eco, completion=details, passed_over=[why]
+        ),
+    )
+    result = CliRunner().invoke(app, ["generate", "--no-enrich"])
+    assert result.exit_code == 0, result.output
+    output = " ".join(result.output.split())
+    assert why in output
+    # Text from the project is printed as it is, not as markup.
+    assert "left as the generator wrote it: pnpm-lock.yaml has no entry for [red]b@2[/red], required by a@1." in output
+
+
+def test_generate_says_how_many_suppliers_are_inferred(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from sbombox_core import load
+    from sbombox_core.generate import GenerationResult
+    from sbombox_core.generate.complete import CompletionDetails
+
+    (tmp_path / "Cargo.lock").write_text("version = 3\n")
+    sbom = load(json.dumps({"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": []}))
+    details = CompletionDetails(packages=9, with_hash=9, with_license=8, with_supplier=7, inferred_supplier=3)
+    monkeypatch.setattr(
+        "sbombox_core.generate.generate_with_report",
+        lambda root, eco, fmt, **_: GenerationResult(sbom=sbom, generator="syft", ecosystems=eco, completion=details),
+    )
+    result = CliRunner().invoke(app, ["generate"])
+    assert result.exit_code == 0, result.output
+    assert "supplier 7 (3 inferred), SHA-256" in " ".join(result.output.split())
 
 
 def test_unrecognised_project_is_handed_to_the_generators(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

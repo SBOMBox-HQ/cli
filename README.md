@@ -1,6 +1,6 @@
 # SBOMBox CLI
 
-Generate, score, check and upload SBOMs from the command line.
+Generate, scan, score, check and upload SBOMs from the command line.
 
 This repository holds two Python packages, released together at the same version:
 
@@ -24,6 +24,10 @@ uv tool install sbombox
 Docs: [sbombox.com/docs/cli](https://sbombox.com/docs/cli). In CI, use the [GitHub Action](https://github.com/sbombox-hq/action).
 
 The CLI sends anonymous usage data and asks before the first run in a terminal; see [Usage data](packages/cli/README.md#usage-data) for what is sent and how to turn it off.
+
+## What `generate` covers
+
+About 40 languages, C and C++ builds, device builds, containers, Kubernetes, Terraform, CI files, WordPress and Drupal, with or without a lockfile. The [CLI's README](packages/cli/README.md#what-generate-covers) has the full list.
 
 ## Develop
 

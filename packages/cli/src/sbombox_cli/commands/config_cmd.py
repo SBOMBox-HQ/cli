@@ -13,8 +13,20 @@ TEMPLATE = """\
 # The API URL and tokens are not set here: a repository cannot choose where
 # credentials are sent. Use SBOMBOX_API_URL or api_url in ~/.sbombox/config.yml.
 project_id: ""
-# Format `sbombox generate` writes when --format is not given: cyclonedx or spdx.
+# Format `sbombox generate` writes when --format is not given: cyclonedx, spdx,
+# or with a version, such as cyclonedx-1.7 or spdx-3.0.
 default_format: cyclonedx
+# Who makes the SBOMs, who supplies the software, and the licence of the SBOM itself.
+# author: Acme Ltd
+# supplier: Acme Ltd
+# sbom_license: CC0-1.0
+# Packages `sbombox generate` must never look up in public registries, if your
+# lockfile does not show they are private. * matches anything.
+# private_packages: ["@acme/*", "acme-*", "com.acme:*"]
+# Licences of packages that do not state theirs: an SPDX id, or a name.
+# licenses: {"acme-ui": "MIT", "nuget/Acme.Drawing": "Commercial"}
+# Vulnerabilities `sbombox scan` leaves out. Say why in a comment.
+# ignore_vulnerabilities: ["CVE-2024-1234"]
 # Anonymous usage data for runs in this repository (see `sbombox config --telemetry status`).
 telemetry: true
 """

@@ -100,6 +100,8 @@ app.add_typer(ci_app, name="ci", rich_help_panel=SETUP)
 from sbombox_cli.commands.check import check
 app.command("generate", rich_help_panel=ASSESS, help="Generate an SBOM for a project directory.")(generate)
 app.command("check", rich_help_panel=ASSESS, help="Generate and score an SBOM locally without uploading (for pre-commit).")(check)
+from sbombox_cli.commands.scan import scan
+app.command("scan", rich_help_panel=ASSESS, help="Find known vulnerabilities and unsupported versions, without uploading.")(scan)
 app.command("score", rich_help_panel=ASSESS, help="Score an SBOM's quality from 0 to 10.")(score)
 app.command("compliance", rich_help_panel=ASSESS, help="Check an SBOM against a compliance ruleset.")(compliance)
 app.command("list", rich_help_panel=ASSESS, help="List the components in an SBOM.")(list_components)

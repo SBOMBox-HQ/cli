@@ -168,3 +168,46 @@ def test_unknown_registry_is_explained() -> None:
     )
     with pytest.raises(RuntimeError, match="registry could not be reached"):
         _generate("nope.example/x:1", None, tools=("syft",), syft_fails=stderr)
+
+
+def test_os_packages_take_their_supplier_from_publisher(monkeypatch: pytest.MonkeyPatch) -> None:
+    maintainer = "Natanael Copa <ncopa@alpinelinux.org>"
+    body = {
+        **SYFT_CDX,
+        "components": [
+            {"type": "library", "name": "musl", "version": "1.2.5-r0", "purl": "pkg:apk/alpine/musl@1.2.5-r0",
+             "publisher": maintainer},
+            {"type": "library", "name": "tar", "version": "1.35", "purl": "pkg:deb/debian/tar@1.35",
+             "publisher": "Janitor", "supplier": {"name": "Debian"}},
+            {"type": "library", "name": "bash", "version": "5.2", "purl": "pkg:rpm/redhat/bash@5.2",
+             "publisher": "Red Hat, Inc."},
+            {"type": "library", "name": "zlib", "version": "1.3", "purl": "pkg:apk/alpine/zlib@1.3"},
+            {"type": "library", "name": "left-pad", "version": "1.3.0", "purl": "pkg:npm/left-pad@1.3.0",
+             "publisher": "someone"},
+        ],
+    }
+    monkeypatch.setitem(globals(), "SYFT_CDX", body)
+    result, _ = _generate("alpine:3.20", None)
+    c = {x["name"]: x for x in json.loads(serialize_sbom(result.sbom, "cyclonedx-1.6"))["components"]}
+    label = {"name": "sbombox:supplier:source", "value": "publisher"}
+    assert c["musl"]["supplier"] == {"name": maintainer} and c["musl"]["publisher"] == maintainer
+    assert c["musl"]["properties"] == [label]
+    assert c["bash"]["supplier"] == {"name": "Red Hat, Inc."} and c["bash"]["properties"] == [label]
+    # An existing supplier stays, nothing is made up, and language packages are left alone.
+    assert c["tar"]["supplier"] == {"name": "Debian"} and "properties" not in c["tar"]
+    assert "supplier" not in c["zlib"] and "supplier" not in c["left-pad"]
+
+
+def test_filling_image_suppliers_changes_only_supplier_coverage(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sbombox_core import score
+    from sbombox_core.compliance import check_compliance
+
+    component = {**SYFT_CDX["components"][0], "publisher": "Alpine"}
+    monkeypatch.setitem(globals(), "SYFT_CDX", {**SYFT_CDX, "components": [component]})
+    after = _generate("alpine:3.20", None)[0].sbom
+    before = after.model_copy(deep=True)
+    before.components[0].supplier = None
+    old, new = ({f.name: f.score for cat in score(s).categories for f in cat.features} for s in (before, after))
+    assert {k for k in new if new[k] != old[k]} == {"supplier_coverage"}
+    # The supplier requirement already accepted a publisher.
+    assert check_compliance(before).requirements == check_compliance(after).requirements

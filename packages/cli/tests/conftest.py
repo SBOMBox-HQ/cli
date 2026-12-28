@@ -13,5 +13,5 @@ def _private_home(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.Temp
     monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
     monkeypatch.setattr("sbombox_cli.auth._keyring", lambda: None)
     monkeypatch.setattr("sbombox_cli.config._warned", set())
-    for var in ("SBOMBOX_API_URL", "SBOMBOX_TOKEN", "SBOMBOX_PROJECT"):
+    for var in ("SBOMBOX_API_URL", "SBOMBOX_TOKEN", "SBOMBOX_PROJECT", "SBOMBOX_CACHE_DIR", "SBOMBOX_NO_CACHE", "XDG_CACHE_HOME"):
         monkeypatch.delenv(var, raising=False)

@@ -3,7 +3,7 @@
 Each reader returns the packages a lockfile pins, as :class:`LockedPackage`,
 with what the file itself records: the version, the digest of the package
 archive where the format keeps one, the packages each one requires, and, for
-Composer, licences and authors. :func:`manifest_root` reads the project's own
+Composer and npm, licences (Composer also authors). :func:`manifest_root` reads the project's own
 name and version from its manifest.
 
 Digests of the published archive are taken, plus one exception: Go modules
@@ -14,7 +14,9 @@ hashes but identify something else are left out, because a consumer checking
 them against the downloaded file would find a mismatch:
 
 * ``Podfile.lock`` checksums hash the podspec, not the pod's sources;
-* Conan recipe revisions and Swift/Git commit ids are not archive digests.
+* Conan recipe revisions and Swift/Git commit ids are not archive digests;
+* npm and pnpm digests of packages fetched from Git are of an archive built
+  from a commit, not of the release published under that name and version.
 
 Files are parsed, never executed, symlinks are not followed and every file is
 size-capped (see :func:`sbombox_core.generate.python._read_text`).
@@ -30,6 +32,7 @@ import re
 import tomllib
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
 
 from sbombox_core.generate.python import MAX_LOCKFILE_BYTES, _read_text
 from sbombox_core.model.common import Hash
@@ -50,12 +53,32 @@ _log = logging.getLogger(__name__)
 
 #: Largest manifest read, in bytes.
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+#: Directories whose lockfiles do not make a repository a project of that language too.
+NOT_THE_PRODUCT = re.compile(
+    r"(?i)\..*|node_modules|venv|target|bin|obj|build|dist|vendor(?:ed|[_-]patched|[_-]prefixed)?|third[_-]?party|external|pods|site-packages|docs?|"
+    r"documentation|website|(?:.*[_.-])?tests?(?:data)?|tests?[_-].*|__tests__|specs?|e2e|fixtures?|__fixtures__|snapshots?|"
+    r"(?:.*[_-])?examples?|samples?|demos?|templates?|benchmarks?|playgrounds?|fuzz"
+)
+#: Those of them that ``--include-tests`` reads.
+TEST_FOLDERS = re.compile(
+    r"(?i)(?:.*[_.-])?tests?(?:data)?|tests?[_-].*|__tests__|specs?|e2e|fixtures?|__fixtures__|snapshots?|"
+    r"(?:.*[_-])?examples?|samples?|demos?|benchmarks?|playgrounds?|fuzz"
+)
+#: What a Maven or Gradle build starts with.
+JAVA_BUILDS = ("pom.xml", "settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts")
+#: How deep below the project a lockfile of another language is looked for.
+NESTED_DEPTH = 7
 #: Directory levels searched below the root for per-project NuGet lockfiles.
 MAX_NESTED_DEPTH = 6
 _SKIP_DIRS = {".git", "node_modules", ".venv", "target", "bin", "obj", "vendor", "Pods", ".build"}
 
 _HEX64 = re.compile(r"[0-9a-fA-F]{64}")
 _HEX40 = re.compile(r"[0-9a-fA-F]{40}")
+
+
+#: An origin that is not a registry, such as a file or a directory. A Git
+#: repository whose address is known is its URL after ``git+`` instead.
+ELSEWHERE = "elsewhere"
 
 
 def package_key(purl_type: str, namespace: str | None, name: str) -> str:
@@ -81,6 +104,8 @@ class LockedPackage:
     local: bool = False
     #: Component properties to record with the hashes, e.g. where a digest came from.
     properties: dict[str, str] = field(default_factory=dict)
+    #: The registry URLs the lockfile says it came from, or :data:`ELSEWHERE`; empty when it does not say.
+    origins: list[str] = field(default_factory=list)
 
     @property
     def key(self) -> str:
@@ -98,11 +123,19 @@ class Lockfile:
     graph: bool = False
     #: The root project's direct requirements, ``(name, version or None)``, when known.
     direct: list[tuple[str, str | None]] | None = None
+    #: The packages a release contains, when the file and the manifests say; ``None`` when they do not.
+    shipped: list[LockedPackage] | None = None
+    #: Why the file's graph is not used, for the user; ``None`` when it is, or has none.
+    graph_problem: str | None = None
+    _index: dict[str, list[LockedPackage]] = field(default_factory=dict, init=False, repr=False)
+    _indexed: int = field(default=0, init=False, repr=False)
 
     def resolve(self, name: str, version: str | None = None) -> LockedPackage | None:
         """The package ``name`` (at ``version`` when there are several)."""
-        wanted = _split_name(self.type, name)
-        found = [p for p in self.packages if p.key == package_key(self.type, *wanted)]
+        for package in self.packages[self._indexed :]:
+            self._index.setdefault(package.key, []).append(package)
+        self._indexed = len(self.packages)
+        found = self._index.get(package_key(self.type, *_split_name(self.type, name)), [])
         if version is not None:
             exact = [p for p in found if p.version == version]
             if exact:
@@ -136,6 +169,20 @@ def read_lockfiles(project_path: Path, ecosystems: list[str]) -> list[Lockfile]:
             if lock is not None:
                 found.extend(lock if isinstance(lock, list) else [lock])
     return found
+
+
+def read_lockfile(path: Path) -> list[Lockfile]:
+    """The one lockfile at ``path``, wherever in the project it is; empty if it cannot be read."""
+    reader = LOCKFILES.get(path.name)
+    if reader is None:
+        return []
+    try:
+        lock = reader(path.parent)
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        _log.info("Cannot read %s: %s", path, exc)
+        return []
+    locks = lock if isinstance(lock, list) else [lock] if lock is not None else []
+    return [found for found in locks if found.path == path]
 
 
 def manifest_root(project_path: Path, ecosystems: list[str]) -> ManifestRoot | None:
@@ -175,6 +222,8 @@ def _cargo(project_path: Path) -> Lockfile | None:
             version=_str(entry.get("version")),
             local=source is None,
         )
+        if isinstance(source, str):
+            package.origins = [re.sub(r"^(registry|sparse)\+", "", source)]
         checksum = entry.get("checksum")
         if isinstance(checksum, str) and _HEX64.fullmatch(checksum):
             package.hashes.append(Hash(alg="SHA-256", content=checksum.lower()))
@@ -241,6 +290,8 @@ def _composer(project_path: Path) -> Lockfile | None:
         namespace, name = _split_name("composer", entry["name"])
         package = LockedPackage(type="composer", namespace=namespace, name=name, version=_str(entry.get("version")))
         dist = _dict(entry.get("dist"))
+        # Packagist asks to be told of an installation; a private repository or a Git one has another address or none.
+        package.origins = [_str(entry.get("notification-url")) or ELSEWHERE]
         shasum = dist.get("shasum")
         if isinstance(shasum, str) and _HEX40.fullmatch(shasum):
             package.hashes.append(Hash(alg="SHA-1", content=shasum.lower()))
@@ -271,15 +322,20 @@ def _gem(project_path: Path) -> Lockfile | None:
     by_name: dict[str, LockedPackage] = {}
     checksums: dict[tuple[str, str], str] = {}
     section, current = "", None
+    remotes: list[str] = []
     for line in text.splitlines():
         if line and not line.startswith(" "):
-            section, current = line.strip(), None
+            section, current, remotes = line.strip(), None, []
+            continue
+        if section in ("GEM", "GIT") and line.startswith("  remote: "):
+            remotes.append(("git+" if section == "GIT" else "") + line[10:].strip())
             continue
         if section in ("GEM", "GIT", "PATH") and (m := _GEM_SPEC.match(line)):
             name, version = m.group(1), _gem_version(m.group(2))
             current = by_name.get(name)
             if current is None:
                 current = LockedPackage(type="gem", name=name, version=version, local=section == "PATH")
+                current.origins = list(remotes) if section != "PATH" else [ELSEWHERE]
                 by_name[name] = current
                 lock.packages.append(current)
         elif section in ("GEM", "GIT", "PATH") and current is not None and (m := _GEM_DEP.match(line)):
@@ -301,6 +357,7 @@ def _gem_version(value: str) -> str:
     return re.split(r"-(?=[a-z])", value.strip(), maxsplit=1)[0]
 
 
+_GO_REPLACED = re.compile(r"^\s*(?:replace\s+)?([^\s()]+)(?:\s+v\S+)?\s+=>\s+\.{0,2}/")
 _GO_REQUIRE = re.compile(r"^\s*(?:require\s+)?([^\s()]+)\s+(v[^\s]+)(\s*//\s*indirect)?\s*$")
 
 
@@ -311,6 +368,7 @@ def _golang(project_path: Path) -> Lockfile | None:
         return None
     lock = Lockfile(path=path, type="golang", direct=[])
     sums = _go_sum(project_path)
+    replaced = {m.group(1) for line in text.splitlines() if (m := _GO_REPLACED.match(line))}
     block = False
     for raw in text.splitlines():
         line = raw.strip()
@@ -324,6 +382,8 @@ def _golang(project_path: Path) -> Lockfile | None:
             continue
         namespace, name = _split_name("golang", m.group(1))
         package = LockedPackage(type="golang", namespace=namespace, name=name, version=m.group(2))
+        if m.group(1) in replaced:  # by a directory
+            package.origins = [ELSEWHERE]
         digest = sums.get((m.group(1), m.group(2)))
         if digest:
             package.hashes.append(Hash(alg="SHA-256", content=digest))
@@ -376,6 +436,8 @@ def _pub(project_path: Path) -> Lockfile | None:
             type="pub", name=name, version=_str(entry.get("version")), local=entry.get("source") in ("path", "sdk")
         )
         description = entry.get("description")
+        hosted = _str(_dict(description).get("url")) if entry.get("source") == "hosted" else ELSEWHERE
+        package.origins = [hosted] if hosted else []
         digest = description.get("sha256") if isinstance(description, dict) else None
         if isinstance(digest, str) and _HEX64.fullmatch(digest):
             package.hashes.append(Hash(alg="SHA-256", content=digest.lower()))
@@ -410,6 +472,13 @@ def _cocoapods(project_path: Path) -> Lockfile | None:
             dep_name = str(dep).split(" ", 1)[0].split("/")[0]
             if dep_name != name and (dep_name, None) not in package.requires:
                 package.requires.append((dep_name, None))
+    for repo, names in _dict(data.get("SPEC REPOS")).items():
+        for name in names if isinstance(names, list) else []:
+            if (package := by_name.get(str(name).split("/")[0])) is not None:
+                package.origins.append(str(repo))
+    for name in _dict(data.get("EXTERNAL SOURCES")):
+        if (package := by_name.get(str(name).split("/")[0])) is not None:
+            package.origins.append(ELSEWHERE)
     for dep in data.get("DEPENDENCIES") or []:
         dep_name = str(dep).split(" ", 1)[0].split("/")[0]
         if lock.direct is not None and (dep_name, None) not in lock.direct:
@@ -419,8 +488,10 @@ def _cocoapods(project_path: Path) -> Lockfile | None:
 
 _MIX_ENTRY = re.compile(
     r'^\s*"([^"]+)":\s*\{:hex,\s*:"?([\w.-]+)"?,\s*"([^"]+)",\s*"[0-9a-fA-F]*",\s*\[[^\]]*\],\s*'
-    r'\[(.*)\],\s*"[^"]*",\s*"([0-9a-fA-F]{64})"\}',
+    r'\[(.*)\],\s*"([^"]*)",\s*"([0-9a-fA-F]{64})"\}',
 )
+#: An entry that is not from a Hex repository, such as ``"name": {:git, ...``.
+_MIX_OTHER = re.compile(r'^\s*"([^"]+)":\s*\{:(?!hex\b)')
 _MIX_DEP = re.compile(r'\{:"?([\w.-]+)"?,')
 
 
@@ -432,15 +503,20 @@ def _mix(project_path: Path) -> Lockfile | None:
     lock = Lockfile(path=path, type="hex", graph=True)
     for line in text.splitlines():
         if not (m := _MIX_ENTRY.match(line)):
+            if other := _MIX_OTHER.match(line):
+                lock.packages.append(LockedPackage(type="hex", name=other.group(1), origins=[ELSEWHERE]))
             continue
-        package = LockedPackage(type="hex", name=m.group(2), version=m.group(3))
-        package.hashes.append(Hash(alg="SHA-256", content=m.group(5).lower()))
+        # The repository: "hexpm", or "hexpm:acme" for an organisation's private packages.
+        package = LockedPackage(type="hex", name=m.group(2), version=m.group(3), origins=[m.group(5)])
+        package.hashes.append(Hash(alg="SHA-256", content=m.group(6).lower()))
         package.requires = [(dep, None) for dep in _MIX_DEP.findall(m.group(4))]
         lock.packages.append(package)
     return lock if lock.packages else None
 
 
 _REBAR_PKG = re.compile(r'\{<<"([^"]+)">>,\s*\{pkg,\s*<<"([^"]+)">>,\s*<<"([^"]+)">>(?:,[^}]*)?\},\s*(\d+)\}')
+#: Any other kind of entry: ``{<<"name">>,{git,...``.
+_REBAR_OTHER = re.compile(r'\{<<"([^"]+)">>,\s*\{(?!pkg\b)[a-z_]+,')
 _REBAR_EXT = re.compile(r"\{pkg_hash_ext,\s*\[(.*?)\]\}", re.S)
 _REBAR_HASH = re.compile(r'\{<<"([^"]+)">>,\s*<<"([0-9A-Fa-f]{64})">>\}')
 
@@ -460,6 +536,7 @@ def _rebar(project_path: Path) -> Lockfile | None:
         lock.packages.append(package)
         if level == "0" and lock.direct is not None:
             lock.direct.append((pkg, version))
+    lock.packages += [LockedPackage(type="hex", name=n, origins=[ELSEWHERE]) for n in _REBAR_OTHER.findall(text)]
     return lock if lock.packages else None
 
 
@@ -479,7 +556,7 @@ def _swift(project_path: Path) -> Lockfile | None:
             continue
         namespace, name = _split_name("swift", _swift_identity(location))
         lock.packages.append(
-            LockedPackage(type="swift", namespace=namespace, name=name, version=_str(state.get("version")))
+            LockedPackage(type="swift", namespace=namespace, name=name, version=_str(state.get("version")) or _str(state.get("revision")))
         )
     manifest = _read_text(project_path / "Package.swift", MAX_MANIFEST_BYTES)
     if manifest is not None:
@@ -506,7 +583,9 @@ def _conan(project_path: Path) -> Lockfile | None:
     lock = Lockfile(path=path, type="conan")
     for ref in data.get("requires") or []:
         if isinstance(ref, str) and (m := _CONAN_REF.match(ref)):
-            lock.packages.append(LockedPackage(type="conan", name=m.group(1), version=m.group(2)))
+            # "name/version@user/channel": Conan Center has no packages with a user.
+            owned = [ELSEWHERE] if "@" in ref.split("#", 1)[0].rstrip("@") else []
+            lock.packages.append(LockedPackage(type="conan", name=m.group(1), version=m.group(2), origins=owned))
     direct = _conanfile_requires(project_path)
     lock.direct = direct or None
     return lock if lock.packages else None
@@ -584,7 +663,578 @@ def _gradle_verification(project_path: Path, lock: Lockfile) -> None:
                 break
 
 
+# npm and pnpm
+
+
+@dataclass
+class _NpmNode:
+    """One installed copy of a package: a ``node_modules`` path, or a pnpm snapshot."""
+
+    name: str
+    version: str | None
+    integrity: Any = None
+    license: Any = None
+    local: bool = False
+    #: Where it was fetched from (see :attr:`LockedPackage.origins`).
+    origin: str | None = None
+    #: Keys of the nodes this one requires.
+    requires: list[str] = field(default_factory=list)
+
+
+#: Longest ``node_modules`` path followed in a ``package-lock.json``. It bounds the
+#: walk up the tree for each dependency; real paths stay far below it.
+_MAX_NPM_PATH = 1024
+_SRI_ALGORITHMS = (("sha512-", "SHA-512", 64), ("sha384-", "SHA-384", 48), ("sha256-", "SHA-256", 32))
+
+
+def _sri(value: Any) -> Hash | None:
+    """The strongest digest of an ``integrity`` value; ``None`` for SHA-1 alone.
+
+    SHA-1 is left out rather than recorded: it would look like the package has a
+    digest and keep the registry step from fetching the SHA-512.
+    """
+    tokens = value[:4096].split() if isinstance(value, str) else []
+    for prefix, alg, size in _SRI_ALGORITHMS:
+        for token in tokens:
+            if token.startswith(prefix) and (digest := _b64_hex(token[len(prefix) :].split("?", 1)[0], size)):
+                return Hash(alg=alg, content=digest)
+    return None
+
+
+def _npm_origin(resolved: str | None) -> str | None:
+    """The URL a package was fetched from; ``None`` when all that is recorded is its version."""
+    if not resolved or resolved[0].isdigit() or resolved.startswith("npm:"):
+        return None
+    return resolved if resolved.startswith(("https://", "http://", "git+")) else ELSEWHERE
+
+
+def _npm_licenses(value: Any) -> list[str]:
+    """``license`` as npm records it: a string, or the old ``{type}`` and list forms."""
+    values = value if isinstance(value, list) else [value]
+    names = [_str(v.get("type") if isinstance(v, dict) else v) for v in values[:10]]
+    # "SEE LICENSE IN <file>" points at a licence without naming it.
+    return [n for n in names if n and not n.upper().startswith("SEE LICENSE")]
+
+
+def _npm_lockfile(
+    path: Path, nodes: dict[str, _NpmNode], production: list[str], development: list[str], problem: str | None
+) -> Lockfile:
+    """A :class:`Lockfile` from installed copies, one package per name and version.
+
+    An SBOM has one component per name and version, so the requirements of
+    several copies are united; each edge goes to the version that copy really
+    gets. If a requirement cannot be resolved (``problem``), the file does not
+    describe one consistent tree and its graph is left out altogether.
+
+    A development requirement is a direct dependency only where production code
+    does not already pull the package in: release SBOMs leave development
+    dependencies out, and should not gain an edge that exists only in development.
+    """
+    lock = Lockfile(path=path, type="npm", graph=problem is None, direct=[], graph_problem=problem)
+    packages: dict[tuple[str, str | None], LockedPackage] = {}
+    requires: dict[tuple[str, str | None], dict[tuple[str, str | None], None]] = {}
+    digests: dict[tuple[str, str | None], dict[tuple[str, str], Hash]] = {}
+    for node in nodes.values():
+        # Case-folded, as components are matched on case-folded names.
+        key = (node.name.lower(), node.version)
+        package = packages.get(key)
+        if package is None:
+            namespace, name = _split_name("npm", node.name)
+            package = LockedPackage(type="npm", namespace=namespace, name=name, version=node.version, local=node.local)
+            packages[key] = package
+            lock.packages.append(package)
+        digest = _sri(node.integrity)
+        if digest is not None:
+            digests.setdefault(key, {})[(digest.alg, digest.content)] = digest
+        if node.origin and node.origin not in package.origins:
+            package.origins.append(node.origin)
+        package.licenses = package.licenses or _npm_licenses(node.license)
+        wanted = requires.setdefault(key, {})
+        for target in node.requires:
+            wanted[(nodes[target].name, nodes[target].version)] = None
+    for key, package in packages.items():
+        found = list(digests.get(key, {}).values())
+        if len(found) == 1:  # several: the same name and version from two sources, no single right answer
+            package.hashes = found
+        if lock.graph:
+            package.requires = list(requires[key])
+
+    shipped = set(production)
+    queue = list(production)
+    while queue:
+        for target in nodes[queue.pop()].requires:
+            if target not in shipped:
+                shipped.add(target)
+                queue.append(target)
+    released = dict.fromkeys((nodes[key].name.lower(), nodes[key].version) for key in shipped)
+    lock.shipped = [packages[key] for key in released]
+    if not lock.graph:
+        return lock
+    direct = [*production, *(key for key in development if key not in shipped)]
+    lock.direct = list(dict.fromkeys((nodes[key].name, nodes[key].version) for key in direct))
+    return lock
+
+
+def _npm(project_path: Path) -> Lockfile | None:
+    """``npm-shrinkwrap.json``, which npm prefers when both exist, or ``package-lock.json``."""
+    return _npm_file(project_path, "npm-shrinkwrap.json") or _npm_file(project_path, "package-lock.json")
+
+
+def _npm_file(project_path: Path, *names: str) -> Lockfile | None:
+    for path in (project_path / name for name in names):
+        data = _json(path)
+        if not isinstance(data, dict):
+            continue
+        if isinstance(data.get("packages"), dict):  # npm 7 and later
+            entries = {k: v for k, v in data["packages"].items() if isinstance(v, dict) and len(k) <= _MAX_NPM_PATH}
+        elif isinstance(data.get("dependencies"), dict):  # npm 5 and 6
+            entries = _npm_v1_entries(data["dependencies"])
+            entries[""] = _dict(_json(project_path / "package.json"))
+        else:
+            continue
+        return _npm_tree(path, entries)
+    return None
+
+
+def _npm_v1_entries(dependencies: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """A ``lockfileVersion: 1`` tree as the flat, path-keyed entries of later versions."""
+    entries: dict[str, dict[str, Any]] = {}
+    stack = [("", dependencies)]
+    while stack:
+        parent, children = stack.pop()
+        for name, entry in children.items():
+            path = f"{parent}node_modules/{name}"
+            if not isinstance(entry, dict) or len(path) > _MAX_NPM_PATH:
+                continue
+            version = _str(entry.get("version")) or ""
+            converted = {
+                "version": version if version[:1].isdigit() else None,
+                "resolved": entry.get("resolved") or version,
+                "integrity": entry.get("integrity"),
+                "dependencies": _dict(entry.get("requires")),
+            }
+            if version.startswith("npm:"):  # an alias: "npm:string-width@4.2.3"
+                converted["name"], _, converted["version"] = version[4:].rpartition("@")
+            entries[path] = converted
+            if isinstance(entry.get("dependencies"), dict):
+                stack.append((f"{path}/", entry["dependencies"]))
+    return entries
+
+
+def _npm_tree(path: Path, entries: dict[str, dict[str, Any]]) -> Lockfile:
+    nodes: dict[str, _NpmNode] = {}
+    #: Directories with a ``node_modules`` of their own, so the walk up skips the others.
+    parents: set[str] = set()
+    for key, entry in entries.items():
+        before, found, installed_as = key.rpartition("node_modules/")
+        if found:
+            parents.add(before)
+        if not key or entry.get("link"):
+            continue
+        # "name" is written when it differs from the path: aliases and workspace members.
+        name = _str(entry.get("name")) or (installed_as if found else key.rpartition("/")[2])
+        resolved = _str(entry.get("resolved")) or ""
+        nodes[key] = _NpmNode(
+            name=name,
+            version=_str(entry.get("version")),
+            integrity=None if resolved.startswith(("git", "github:")) else entry.get("integrity"),
+            license=entry.get("license"),
+            local=not found,
+            origin=_npm_origin(resolved),
+        )
+
+    for key, node in nodes.items():
+        # A package bundled in another came in that one's archive, wherever that is from.
+        carrier = key
+        while carrier in nodes and entries[carrier].get("inBundle"):
+            carrier = carrier.rpartition("/node_modules/")[0]
+        if carrier != key and carrier in nodes and node.origin is None:
+            node.origin = nodes[carrier].origin
+
+    def lookup(bases: list[str], name: str) -> str | None:
+        """Node's own resolution: the nearest ``node_modules`` upwards that has ``name``."""
+        for base in bases:
+            key = f"{base}node_modules/{name}"
+            if key in entries:
+                target = entries[key].get("resolved") if entries[key].get("link") else key
+                return target if isinstance(target, str) and target in nodes else None
+        return None
+
+    problem: str | None = None
+
+    def targets(key: str, fields: tuple[str, ...]) -> list[str]:
+        nonlocal problem
+        bases, directory = [], key
+        while directory:
+            if f"{directory}/" in parents:
+                bases.append(f"{directory}/")
+            directory = directory.rpartition("/")[0]
+        if "" in parents:
+            bases.append("")
+        entry = entries.get(key, {})
+        optional = _dict(entry.get("optionalDependencies"))
+        found: dict[str, None] = {}
+        for section in fields:
+            for name in _dict(entry.get(section)):
+                target = lookup(bases, name)
+                if target is not None:
+                    found[target] = None
+                elif section in ("dependencies", "devDependencies") and name not in optional and problem is None:
+                    owner = _printable(key or "the project")
+                    problem = f"{path.name} has no entry for {_printable(name)}, required by {owner}"
+        return list(found)
+
+    shipped = ("dependencies", "optionalDependencies", "peerDependencies")
+    for key, node in nodes.items():
+        node.requires = targets(key, shipped)
+    production, development = targets("", shipped), targets("", ("devDependencies",))
+    return _npm_lockfile(path, nodes, production, development, problem)
+
+
+def _pnpm(project_path: Path) -> list[Lockfile]:
+    """``pnpm-lock.yaml``, formats 5 to 9. It records no licences.
+
+    Newer pnpm may put a document that pins pnpm itself before the project's.
+    Each is a tree of its own.
+    """
+    path = project_path / "pnpm-lock.yaml"
+    return [_pnpm_tree(path, d) for d in _yaml_documents(path) if isinstance(d, dict) and "lockfileVersion" in d]
+
+
+def _pnpm_tree(path: Path, data: dict[str, Any]) -> Lockfile:
+    major = re.match(r"\d+", str(data["lockfileVersion"]))
+    old_keys = major is not None and int(major.group()) < 6
+    packages = _dict(data.get("packages"))
+    # Format 9 keeps what each installed copy requires apart from the package; before, a copy is a package.
+    split = major is not None and int(major.group()) >= 9
+    snapshots = _dict(data.get("snapshots")) if split else packages
+
+    nodes: dict[str, _NpmNode] = {}
+    for key in dict.fromkeys([*snapshots, *packages]) if split else packages:
+        if not isinstance(key, str):
+            continue
+        base = key.split("(", 1)[0]  # "react-dom@19.2.0(react@19.2.0)": the peers this copy got
+        entry = _dict(packages.get(base if split else key))
+        name, version = _pnpm_name(base, old_keys)
+        name, version = _str(entry.get("name")) or name, _str(entry.get("version")) or version
+        if not name:
+            continue
+        resolution = _dict(entry.get("resolution"))
+        from_git = (
+            resolution.get("gitHosted")
+            or resolution.get("type") == "git"
+            or str(resolution.get("tarball")).startswith("https://codeload.github.com/")
+        )
+        elsewhere = from_git or resolution.get("type") == "directory" or key.startswith("file:")
+        # Before format 9, a key that does not start with "/" starts with the registry's host.
+        named_host = None if split or key.startswith("/") else f"https://{key}"
+        nodes[key] = _NpmNode(
+            name=name,
+            version=version,
+            integrity=None if from_git else resolution.get("integrity"),
+            # pnpm records the URL only when it is not the one its registry setting gives.
+            origin=ELSEWHERE if elsewhere else _npm_origin(_str(resolution.get("tarball"))) or named_host,
+        )
+
+    problem = f"{path.name} lists packages without what they require" if packages and not snapshots else None
+
+    def targets(owner: str, section: Any, required: bool) -> list[str]:
+        nonlocal problem
+        found: dict[str, None] = {}
+        for name, value in _dict(section).items():
+            ref = value.get("version") if isinstance(value, dict) else value
+            ref = ref if isinstance(ref, str) else str(ref)
+            if ref.startswith("link:"):  # a workspace member, which is not a package of the lockfile
+                continue
+            # A version, or for an alias or another source the key itself.
+            own = f"/{name}/{ref}" if old_keys else f"{name}@{ref}" if split else f"/{name}@{ref}"
+            target = own if own in nodes else ref if ref in nodes else None
+            if target is not None:
+                found[target] = None
+            elif required and problem is None:
+                problem = f"{path.name} has no entry for {_printable(f'{name}@{ref}')}, required by {_printable(owner)}"
+        return list(found)
+
+    for key, node in nodes.items():
+        entry = _dict(snapshots.get(key))
+        node.requires = [
+            *targets(key, entry.get("dependencies"), True),
+            *targets(key, entry.get("optionalDependencies"), False),
+        ]
+    # A project without workspaces has no "importers" before format 9.
+    root = _dict(_dict(data["importers"]).get(".")) if "importers" in data else data
+    production = [
+        *targets("the project", root.get("dependencies"), True),
+        *targets("the project", root.get("optionalDependencies"), False),
+    ]
+    development = targets("the project", root.get("devDependencies"), True)
+    return _npm_lockfile(path, nodes, production, development, problem)
+
+
+def _pnpm_name(key: str, old_keys: bool) -> tuple[str | None, str | None]:
+    """Name and version from a package key: ``@s/n@1.0.0``, ``/@s/n@1.0.0`` or ``/@s/n/1.0.0_peers``.
+
+    Keys of packages from elsewhere (``n@https://...``, ``github.com/...``)
+    give no version; their entry has it.
+    """
+    if old_keys:
+        m = re.match(r"^/((?:@[^/]+/)?[^/@]+)/(\d[^/_]*)", key)
+    else:
+        m = re.match(r"^/?((?:@[^/@]+/)?[^/@]+)@(?:(\d[^/:]*)$)?", key)
+    return (m.group(1), m.group(2)) if m else (None, None)
+
+
+_YARN_FIELD = re.compile(r'^  "?([^\s":]+)"?:?\s+"?([^"]*)"?$')
+_YARN_DEP = re.compile(r'^    "?([^\s":]+)"?:?\s+"?([^"]*)"?$')
+#: Most workspace members read.
+_MAX_MEMBERS = 5000
+_SHIPPED_FIELDS = ("dependencies", "optionalDependencies")
+
+
+def npm_manifests(project_path: Path) -> list[dict[str, Any]]:
+    """The project's ``package.json`` and those of its workspace members."""
+    root = _dict(_json(project_path / "package.json"))
+    declared = root.get("workspaces")
+    globs = declared.get("packages") if isinstance(declared, dict) else declared
+    wanted: dict[Path, None] = {}
+    unwanted: set[Path] = set()
+    top = project_path.resolve()
+    for glob in globs if isinstance(globs, list) else []:
+        parts = str(glob).lstrip("!").removeprefix("./").strip("/").split("/")
+        if ".." in parts or not parts[0]:
+            continue
+        for path in project_path.glob("/".join([*parts, "package.json"])):
+            if len(wanted) >= _MAX_MEMBERS:
+                break
+            if "node_modules" in path.relative_to(project_path).parts or not path.resolve().is_relative_to(top):
+                continue
+            if str(glob).startswith("!"):
+                unwanted.add(path)
+            else:
+                wanted[path] = None
+    return [root, *(_dict(_json(p)) for p in sorted(wanted) if p not in unwanted)]
+
+
+def _yarn(project_path: Path) -> Lockfile | None:
+    """``yarn.lock``, of Yarn 1 and later.
+
+    Both formats are two-level lists that read the same line by line. An entry
+    is headed by every requirement it answers: ``ms@^2.0.0, ms@^2.1.1:``. What
+    the project itself requires is only in its ``package.json`` files.
+    """
+    path = project_path / "yarn.lock"
+    text = _read_text(path, MAX_LOCKFILE_BYTES)
+    if text is None:
+        return None
+    nodes: dict[str, _NpmNode] = {}
+    answers: dict[str, str] = {}
+    named_nodes: dict[str, list[str]] = {}
+    wanted: list[tuple[_NpmNode, str, str, bool]] = []
+    optional: dict[int, set[str]] = {}
+    node: _NpmNode | None = None
+    section, owner = "", ""
+    for line in text.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        if not line.startswith(" "):
+            keys = [k.strip().strip('"') for k in line.rstrip(":").strip('"').split(",")]
+            # "alias@npm:real@^1": the package is the one the alias stands for.
+            named = re.match(r"^(@?[^@]+)@(?:npm:(@?[^@]+)@)?", keys[0])
+            node, section = None, ""
+            if named and keys[0] != "__metadata":
+                node = nodes[keys[0]] = _NpmNode(name=named.group(2) or named.group(1), version=None)
+                named_nodes.setdefault(named.group(1), []).append(keys[0])
+                answers.update(dict.fromkeys((k.replace("@npm:", "@") for k in keys), keys[0]))
+        elif node is None:
+            continue
+        elif line.startswith("      "):
+            if section == "dependenciesMeta" and line.strip() == "optional: true":
+                optional.setdefault(id(node), set()).add(owner)
+        elif line.startswith("    "):
+            if section in _SHIPPED_FIELDS and (m := _YARN_DEP.match(line)):
+                wanted.append((node, m.group(1), m.group(2), section == "dependencies"))
+            owner = line.strip().rstrip(":").strip('"')
+        elif m := _YARN_FIELD.match(line):
+            section, value = "", m.group(2)
+            if m.group(1) == "version":
+                node.version = value
+            elif m.group(1) == "resolved":
+                node.origin = _npm_origin(value) or ELSEWHERE
+            elif m.group(1) == "integrity":  # Yarn 1; later versions keep a digest of their own archive instead
+                node.integrity = value
+            elif m.group(1) == "resolution" and "::__archiveUrl=" in value:
+                node.origin = unquote(value.partition("::__archiveUrl=")[2])
+            elif m.group(1) == "resolution" and "@npm:" not in value:
+                # A workspace member, a patch of a package, or one from elsewhere.
+                if "@workspace:" in value:  # its version there, 0.0.0-use.local, is not its own
+                    node.local, node.version = True, None
+                node.origin = ELSEWHERE
+        else:
+            section = line.strip().rstrip(":")
+
+    manifests = npm_manifests(project_path)
+    members = {m.get("name") for m in manifests}
+    resolutions = _yarn_resolutions(manifests[0])
+    problem: str | None = None
+
+    def forced(name: str, selector: str, requirer: str, version: str | None) -> str | None:
+        """The range the project uses in the place of ``selector``: that of the first resolution that applies."""
+        for parent, parent_range, asked, value in resolutions.get(name, []):
+            if parent in ("", requirer) and parent_range in ("", version) and asked in ("", selector.removeprefix("npm:")):
+                return value
+        return None
+
+    def target(name: str, selector: str, required: bool, requirer: str, version: str | None = None) -> str | None:
+        nonlocal problem
+        for wanted_range in filter(None, (forced(name, selector, requirer, version), selector)):
+            found = answers.get(f"{name}@{wanted_range.removeprefix('npm:')}") or answers.get(f"{name}@{wanted_range}")
+            if found is not None:
+                return found
+        candidates = named_nodes.get(name, [])
+        if len(candidates) == 1:
+            return candidates[0]
+        if required and problem is None and name not in members:
+            problem = (
+                f"{path.name} has no entry for {_printable(f'{name}@{selector}')}, required by {_printable(requirer)}"
+            )
+        return None
+
+    for requirer, name, selector, required in wanted:
+        required = required and name not in optional.get(id(requirer), ())
+        found = target(name, selector, required, requirer.name, requirer.version)
+        # An answer the file does not give could be any version it has: what is shipped then includes them all.
+        for answer in [found] if found is not None else named_nodes.get(name, []) if required else []:
+            if answer not in requirer.requires:
+                requirer.requires.append(answer)
+    has_manifest = bool(manifests[0])
+    settings = _dict(_yaml(project_path / ".yarnrc.yml")) if (project_path / ".yarnrc.yml").is_file() else {}
+
+    def of_catalog(name: str, selector: str) -> str:
+        """The range that ``catalog:`` or ``catalog:react18`` stands for, which ``.yarnrc.yml`` gives."""
+        if not selector.startswith("catalog:"):
+            return selector
+        which = selector.removeprefix("catalog:")
+        catalog = _dict(_dict(settings.get("catalogs")).get(which)) if which else _dict(settings.get("catalog"))
+        return str(catalog.get(name) or selector)
+
+    def direct(fields: tuple[str, ...]) -> list[str]:
+        found = [
+            target(str(name), of_catalog(str(name), str(selector)), field != "optionalDependencies", _str(manifest.get("name")) or "the project")
+            for manifest in manifests
+            for field in fields
+            for name, selector in _dict(manifest.get(field)).items()
+        ]
+        return list(dict.fromkeys(k for k in found if k is not None))
+
+    shipped, development = direct(_SHIPPED_FIELDS), direct(("devDependencies",))
+    lock = _npm_lockfile(path, nodes, _without_members(nodes, shipped), _without_members(nodes, development), problem)
+    if not has_manifest:  # what the project requires is unknown, not nothing
+        lock.direct = lock.shipped = None
+    return lock
+
+
+_RESOLUTION_PART = re.compile(r"((?:@[^/@]+/)?[^/@]+)(?:@(?:npm:)?([^/]*))?(?:/|$)")
+
+
+def _yarn_resolutions(manifest: dict[str, Any]) -> dict[str, list[tuple[str, str, str, str]]]:
+    """``"resolutions"``: package -> who must ask for it, that one's version, the range asked for, the range used.
+
+    Keys are ``b``, ``b@npm:^1.0.0``, ``a/b`` and ``a@npm:2.0.0/b``, and in
+    Yarn 1 also ``**/b`` and ``a/**/b``. What is not stated is empty.
+    """
+    found: dict[str, list[tuple[str, str, str, str]]] = {}
+    for key, value in _dict(manifest.get("resolutions")).items():
+        text = str(key)[:_MAX_NPM_PATH]
+        parts = [(m.group(1), m.group(2) or "") for m in _RESOLUTION_PART.finditer(text)]
+        if not parts:
+            continue
+        name, asked = parts[-1]
+        parent, version = parts[-2] if len(parts) > 1 and parts[-2][0] != "**" else ("", "")
+        found.setdefault(name, []).append((parent, version, asked, str(value)))
+    return found
+
+
+def _without_members(nodes: dict[str, _NpmNode], keys: list[str]) -> list[str]:
+    """``keys`` without workspace members: what each needs is added from its own manifest."""
+    return [k for k in keys if not nodes[k].local]
+
+
+#: A string, or a comma before a closing bracket.
+_TRAILING_COMMA = re.compile(r'("(?:[^"\\]+|\\.)*")|,(?=\s*[}\]])')
+
+
+def _bun(project_path: Path) -> Lockfile | None:
+    """``bun.lock``: JSON but for trailing commas.
+
+    ``packages`` is keyed by where a copy is installed (``a/b`` is the ``b``
+    that only ``a`` gets), ``workspaces`` holds what each member requires.
+    """
+    path = project_path / "bun.lock"
+    text = _read_text(path, MAX_LOCKFILE_BYTES)
+    if text is None:
+        return None
+    try:
+        data = _dict(json.loads(_TRAILING_COMMA.sub(lambda m: m.group(1) or "", text)))
+    except (ValueError, RecursionError) as exc:
+        _log.info("Cannot parse %s: %s", path, exc)
+        return None
+    nodes: dict[str, _NpmNode] = {}
+    meta: dict[str, dict[str, Any]] = {}
+    for key, entry in _dict(data.get("packages")).items():
+        named = re.match(r"^(@?[^@]+)@(.+)$", str(entry[0])) if isinstance(entry, list) and entry else None
+        if named is None or len(key) > _MAX_NPM_PATH:
+            continue
+        node = nodes[key] = _NpmNode(name=named.group(1), version=named.group(2))
+        meta[key] = next((x for x in entry[1:] if isinstance(x, dict)), {})
+        if not named.group(2)[0].isdigit():  # "workspace:...", "github:...", "file:..."
+            node.version, node.local = None, named.group(2).startswith("workspace:")
+            node.origin = ELSEWHERE
+            continue
+        if len(entry) > 1 and isinstance(entry[1], str) and entry[1]:  # empty for the configured registry
+            node.origin = entry[1]
+        node.integrity = entry[-1] if isinstance(entry[-1], str) else None
+
+    def lookup(installed_at: str, name: str) -> str | None:
+        """The nearest copy upwards, as ``node_modules`` directories are searched."""
+        while installed_at:
+            if f"{installed_at}/{name}" in nodes:
+                return f"{installed_at}/{name}"
+            installed_at = re.sub(r"(^|/)(@[^/]+/)?[^/]+$", "", installed_at)
+        return name if name in nodes else None
+
+    problem: str | None = None
+
+    def targets(owner: str, entry: dict[str, Any], fields: tuple[str, ...]) -> list[str]:
+        nonlocal problem
+        found: dict[str, None] = {}
+        for section in fields:
+            for name in _dict(entry.get(section)):
+                target = lookup(owner, name)
+                if target is not None:
+                    found[target] = None
+                elif section == "dependencies" and problem is None:
+                    problem = f"{path.name} has no entry for {_printable(name)}, required by {_printable(owner)}"
+        return list(found)
+
+    for key, node in nodes.items():
+        node.requires = targets(key, meta[key], _SHIPPED_FIELDS)
+    production: dict[str, None] = {}
+    development: dict[str, None] = {}
+    for directory, member in _dict(data.get("workspaces")).items():
+        name = (_str(_dict(member).get("name")) or "") if directory else ""
+        production.update(dict.fromkeys(targets(name, _dict(member), _SHIPPED_FIELDS)))
+        development.update(dict.fromkeys(targets(name, _dict(member), ("devDependencies",))))
+    ships, development_only = (_without_members(nodes, list(found)) for found in (production, development))
+    return _npm_lockfile(path, nodes, ships, development_only, problem)
+
+
+def _printable(value: str) -> str:
+    """A name from the file, fit to print: one short line, no control characters."""
+    return "".join(c for c in value if c.isprintable())[:120]
+
+
 _READERS: dict[str, tuple[Any, ...]] = {
+    "npm": (_npm, _pnpm, _yarn, _bun),
     "cargo": (_cargo,),
     "nuget": (_nuget,),
     "composer": (_composer,),
@@ -596,6 +1246,25 @@ _READERS: dict[str, tuple[Any, ...]] = {
     "swift": (_swift,),
     "conan": (_conan,),
     "maven": (_gradle,),
+}
+#: The reader of each lockfile, by file name, for lockfiles below the project's own.
+LOCKFILES: dict[str, Any] = {
+    "npm-shrinkwrap.json": lambda directory: _npm_file(directory, "npm-shrinkwrap.json"),
+    "package-lock.json": lambda directory: _npm_file(directory, "package-lock.json"),
+    "pnpm-lock.yaml": _pnpm,
+    "yarn.lock": _yarn,
+    "bun.lock": _bun,
+    "Cargo.lock": _cargo,
+    "composer.lock": _composer,
+    "Gemfile.lock": _gem,
+    "go.mod": _golang,
+    "pubspec.lock": _pub,
+    "Podfile.lock": _cocoapods,
+    "mix.lock": _mix,
+    "rebar.lock": _rebar,
+    "Package.resolved": _swift,
+    "conan.lock": _conan,
+    "gradle.lockfile": _gradle,
 }
 
 
@@ -677,8 +1346,9 @@ def _root_maven(project_path: Path) -> ManifestRoot | None:
 
 def _root_nuget(project_path: Path) -> ManifestRoot | None:
     projects = sorted(p for pattern in ("*.csproj", "*.fsproj", "*.vbproj") for p in project_path.glob(pattern))
-    if len(projects) != 1:
-        solutions = sorted(project_path.glob("*.sln")) + sorted(project_path.glob("*.slnx"))
+    solutions = sorted(project_path.glob("*.sln")) + sorted(project_path.glob("*.slnx"))
+    # A project beside a solution of another name only helps to build it.
+    if len(projects) != 1 or (len(solutions) == 1 and solutions[0].stem != projects[0].stem):
         return ManifestRoot(solutions[0].stem, source=solutions[0].name) if len(solutions) == 1 else None
     text = _read_text(projects[0], MAX_MANIFEST_BYTES) or ""
     name = re.search(r"<PackageId>([^<$]+)</PackageId>", text) or re.search(
@@ -743,6 +1413,17 @@ def _root_conan(project_path: Path) -> ManifestRoot | None:
     return ManifestRoot(name.group(1), version.group(1) if version else None, source="conanfile.py") if name else None
 
 
+def _root_native(project_path: Path) -> ManifestRoot | None:
+    """vcpkg.json, else CMake's ``project(name VERSION 1.2)``."""
+    vcpkg = _dict(_json(project_path / "vcpkg.json"))
+    versions = (_str(vcpkg.get(k)) for k in ("version", "version-semver", "version-date", "version-string"))
+    if name := _str(vcpkg.get("name")):
+        return ManifestRoot(name, next((v for v in versions if v), None), None, "vcpkg.json")
+    text = _read_text(project_path / "CMakeLists.txt", MAX_MANIFEST_BYTES) or ""
+    m = re.search(r'^\s*project\s*\(\s*"?([\w.+-]+)"?(?:[^)]*?\bVERSION\s+"?(\d[\w.]*))?', text, re.M | re.I)
+    return ManifestRoot(m[1], m[2], None, "CMakeLists.txt") if m else None
+
+
 def _root_pypi(project_path: Path) -> ManifestRoot | None:
     project = _toml(project_path / "pyproject.toml").get("project")
     if not isinstance(project, dict) or not isinstance(project.get("name"), str):
@@ -764,6 +1445,7 @@ _ROOT_READERS: dict[str, Any] = {
     "cocoapods": _root_cocoapods,
     "conan": _root_conan,
     "pypi": _root_pypi,
+    "c/c++": _root_native,
 }
 
 
@@ -775,7 +1457,7 @@ def _split_name(purl_type: str, name: str) -> tuple[str, str]:
     if purl_type in ("golang", "swift") and "/" in name:
         namespace, _, last = name.rpartition("/")
         return namespace, last
-    if purl_type == "composer" and "/" in name:
+    if purl_type in ("composer", "npm") and "/" in name:
         namespace, _, last = name.partition("/")
         return namespace, last
     if purl_type == "maven" and ":" in name:
@@ -816,7 +1498,7 @@ def _json(path: Path) -> Any:
         return None
     try:
         return json.loads(text)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         _log.info("Cannot parse %s: %s", path, exc)
         return None
 
@@ -833,6 +1515,55 @@ def _yaml(path: Path) -> Any:
     except YAMLError as exc:
         _log.info("Cannot parse %s: %s", path, exc)
         return None
+
+
+#: What aliases may add to a YAML file that people write by hand.
+_MAX_ALIASES = 5_000
+_MAX_MERGED = 20_000
+
+
+def _yaml_documents(path: Path, *, aliases: bool = False) -> list[Any]:
+    """Every document of a YAML file.
+
+    Aliases are refused unless ``aliases``: a few of them can stand for a
+    structure far larger than the file, and no tool writes them to a lockfile.
+    Where people use them, their number and what they merge is limited.
+    """
+    text = _read_text(path, MAX_LOCKFILE_BYTES)
+    if text is None:
+        return []
+    from ruamel.yaml import YAML
+    from ruamel.yaml.composer import Composer, ComposerError
+    from ruamel.yaml.constructor import SafeConstructor
+    from ruamel.yaml.error import YAMLError
+    from ruamel.yaml.events import AliasEvent
+
+    seen = 0
+
+    class NoAliasComposer(Composer):
+        def compose_node(self, parent: Any, index: Any) -> Any:
+            nonlocal seen
+            if self.parser.check_event(AliasEvent) and (seen := seen + 1) > (_MAX_ALIASES if aliases else 0):
+                raise ComposerError(None, None, "aliases are not allowed", self.parser.peek_event().start_mark)
+            return super().compose_node(parent, index)
+
+    class Merging(SafeConstructor):
+        def flatten_mapping(self, node: Any) -> Any:
+            merged = super().flatten_mapping(node)
+            if len(node.value) > _MAX_MERGED:
+                raise ComposerError(None, None, "too much is merged", node.start_mark)
+            return merged
+
+    yaml = YAML(typ="safe", pure=True)
+    yaml.Composer = NoAliasComposer
+    if aliases:
+        yaml.Constructor = Merging
+        yaml.allow_duplicate_keys = True
+    try:
+        return list(yaml.load_all(text))
+    except (YAMLError, ValueError, RecursionError) as exc:
+        _log.info("Cannot parse %s: %s", path, exc)
+        return []
 
 
 def _dict(value: Any) -> dict[str, Any]:

@@ -6,7 +6,7 @@ from datetime import datetime
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
-from sbombox_core.model.common import Contact, Hash, Supplier, drop_unknown_hash_algorithms
+from sbombox_core.model.common import Contact, Hash, LicenseChoice, Supplier, drop_unknown_hash_algorithms
 from sbombox_core.model.component import Component
 
 __all__ = ["Metadata", "Tool", "split_name_email"]
@@ -80,8 +80,13 @@ class Metadata(BaseModel):
     tools: list[Tool] = Field(default_factory=list)
     authors: list[Contact] = Field(default_factory=list)
     component: Component | None = None
-    manufacture: Supplier | None = None
+    #: CycloneDX 1.6 calls the organisation that made the SBOM ``manufacturer``.
+    manufacture: Supplier | None = Field(default=None, validation_alias=AliasChoices("manufacturer", "manufacture"))
     supplier: Supplier | None = None
+    #: When in the software's life the SBOM was made: CycloneDX phases such as ``pre-build``, or other names.
+    lifecycles: list[str] = Field(default_factory=list)
+    #: The licence of the SBOM document itself.
+    licenses: list[LicenseChoice] = Field(default_factory=list)
     properties: dict[str, str] = Field(default_factory=dict)
 
     @field_validator("timestamp", mode="before")
@@ -177,6 +182,20 @@ class Metadata(BaseModel):
             elif isinstance(item, dict):
                 coerced.append(item)
         return coerced
+
+    @field_validator("lifecycles", mode="before")
+    @classmethod
+    def _coerce_lifecycles(cls, value: object) -> object:
+        """Accept CycloneDX's ``[{"phase": "build"}, {"name": "custom"}]``."""
+        if not isinstance(value, list):
+            return []
+        names = [(v.get("phase") or v.get("name")) if isinstance(v, dict) else v for v in value]
+        return [n for n in names if isinstance(n, str) and n]
+
+    @field_validator("licenses", mode="before")
+    @classmethod
+    def _keep_readable_licenses(cls, value: object) -> object:
+        return [v for v in value if isinstance(v, dict | LicenseChoice)] if isinstance(value, list) else []
 
     @field_validator("properties", mode="before")
     @classmethod

@@ -70,9 +70,9 @@ def test_cyclonedx_output_roundtrips(parts):
 def test_spdx_output_has_describes_and_contains(parts):
     doc = json.loads(serialize_sbom(aggregate(parts, _root()), "spdx-2.3"))
     rels = {(r["spdxElementId"], r["relationshipType"], r["relatedSpdxElement"]) for r in doc["relationships"]}
-    assert ("SPDXRef-DOCUMENT", "DESCRIBES", "SPDXRef-Acme-Gateway@2026.12") in rels
-    assert ("SPDXRef-Acme-Gateway@2026.12", "CONTAINS", "SPDXRef-checkout-api@2.14.0") in rels
-    assert ("SPDXRef-web@5.2.0", "CONTAINS", "SPDXRef-web@5.2.0-react@18.3.1") in rels
+    assert ("SPDXRef-DOCUMENT", "DESCRIBES", "SPDXRef-Acme-Gateway-2026.12") in rels
+    assert ("SPDXRef-Acme-Gateway-2026.12", "CONTAINS", "SPDXRef-checkout-api-2.14.0") in rels
+    assert ("SPDXRef-web-5.2.0", "CONTAINS", "SPDXRef-web-5.2.0-react-18.3.1") in rels
     ids = [p["SPDXID"] for p in doc["packages"]]
     assert len(ids) == len(set(ids))
 

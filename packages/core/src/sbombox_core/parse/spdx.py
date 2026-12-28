@@ -128,10 +128,16 @@ def parse_spdx_json(data: dict) -> Sbom:
     packages = [package for package in _as_list(document.get("packages")) if isinstance(package, dict)]
     described_refs = _described_refs(document)
 
+    custom = {
+        ref: entry
+        for entry in _as_list(document.get("hasExtractedLicensingInfos"))
+        if isinstance(entry, dict) and (ref := _text(entry.get("licenseId")))
+    }
+
     components: list[dict[str, Any]] = []
     described_component: dict[str, Any] | None = None
     for package in packages:
-        payload = _component_from_package(package)
+        payload = _component_from_package(package, custom)
         if payload is None:
             continue
         ref = payload.get("bom-ref")
@@ -147,7 +153,7 @@ def parse_spdx_json(data: dict) -> Sbom:
         "spec_version": spec_version,
         "metadata": _build_metadata(document, described_component),
         "components": components,
-        "dependencies": _build_dependencies(document),
+        "dependencies": _build_dependencies(document, described_refs),
         "raw_data": data,
     }
 
@@ -227,11 +233,12 @@ def _build_metadata(document: dict[str, Any], described: dict[str, Any] | None) 
         "tools": tools,
         "authors": authors,
         "component": described,
+        "lifecycles": _as_list(document.get("lifecycles")),
         "properties": properties,
     }
 
 
-def _component_from_package(package: dict[str, Any]) -> dict[str, Any] | None:
+def _component_from_package(package: dict[str, Any], custom: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
     """Map one SPDX package onto the internal component payload.
 
     Returns ``None`` when the package has no usable name, in which case there is
@@ -254,7 +261,7 @@ def _component_from_package(package: dict[str, Any]) -> dict[str, Any] | None:
         "cpe": cpe,
         "supplier": _parse_actor(package.get("supplier")),
         "author": _actor_name(package.get("originator")),
-        "licenses": _licenses_from_spdx(package.get("licenseConcluded"), package.get("licenseDeclared")),
+        "licenses": _package_licenses(package, custom),
         "hashes": _hashes_from_spdx(package),
         "externalReferences": external_refs,
         "properties": _package_properties(package),
@@ -402,6 +409,26 @@ def _algorithm_name(raw: str) -> str:
     return text
 
 
+def _package_licenses(package: dict[str, Any], custom: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """The package's licences, saying which SPDX field they are from.
+
+    A bare ``LicenseRef`` that the document gives a name becomes that name:
+    the reference means nothing outside the document.
+    """
+    concluded = _licenses_from_spdx(package.get("licenseConcluded"))
+    declared = _licenses_from_spdx(package.get("licenseDeclared"))
+    choices = concluded or declared
+    for choice in choices:
+        ref = (choice.get("license") or {}).get("id")
+        entry = custom.get(ref) if ref else None
+        name = _text(entry.get("name")) if entry else None
+        if entry and name and name.upper() not in _PLACEHOLDERS:
+            text = _text(entry.get("extractedText"))
+            choice["license"] = {"name": name, **({"text": text} if text and text != name else {})}
+        choice["acknowledgement"] = "concluded" if concluded else "declared"
+    return choices
+
+
 def _licenses_from_spdx(*values: Any) -> list[dict[str, Any]]:
     """Convert SPDX license fields into license choices, dropping placeholders."""
     choices: list[dict[str, Any]] = []
@@ -450,9 +477,16 @@ def normalize_relationship_type(value: Any) -> str:
     return _CAMEL_BOUNDARY.sub("_", text).upper()
 
 
-def _build_dependencies(document: dict[str, Any]) -> list[dict[str, Any]]:
-    """Fold SPDX relationships into dependency edges, merging shared subjects."""
+def _build_dependencies(document: dict[str, Any], described: set[str]) -> list[dict[str, Any]]:
+    """Fold SPDX relationships into dependency edges, merging shared subjects.
+
+    Generators write "the root contains X" for every package. Where another
+    package depends on X, that says nothing about X being a direct dependency
+    of the root, so only the other edge is kept.
+    """
     edges: dict[str, list[str]] = {}
+    seen: dict[str, set[str]] = {}
+    contained: list[tuple[str, str]] = []
 
     for relationship in _iter_relationships(document):
         kind = normalize_relationship_type(relationship.get("relationshipType"))
@@ -471,10 +505,21 @@ def _build_dependencies(document: dict[str, Any]) -> list[dict[str, Any]]:
         if _is_document_ref(subject):
             continue
 
-        bucket = edges.setdefault(subject, [])
+        bucket = seen.setdefault(subject, set())
         for target in targets:
-            if target != subject and not _is_document_ref(target) and target not in bucket:
-                bucket.append(target)
+            if target == subject or _is_document_ref(target):
+                continue
+            if subject in described and kind in ("CONTAINS", "CONTAINED_BY"):
+                contained.append((subject, target))
+            elif target not in bucket:
+                bucket.add(target)
+                edges.setdefault(subject, []).append(target)
+
+    required = {target for targets in edges.values() for target in targets}
+    for subject, target in contained:
+        if target not in required and target not in seen[subject]:
+            seen[subject].add(target)
+            edges.setdefault(subject, []).append(target)
 
     return [{"ref": ref, "dependsOn": depends_on} for ref, depends_on in edges.items() if depends_on]
 
@@ -672,7 +717,9 @@ def spdx_document_to_dict(data: dict[str, Any]) -> dict[str, Any]:
     """
     if not _looks_like_spdx3(data):
         return data
-    return _spdx3_to_spdx2(data)
+    from sbombox_core.parse.spdx3 import spdx3_to_spdx2
+
+    return spdx3_to_spdx2(data)
 
 
 def _looks_like_spdx3(data: dict[str, Any]) -> bool:
@@ -688,148 +735,7 @@ def _looks_like_spdx3(data: dict[str, Any]) -> bool:
         if isinstance(entry, dict) and "spdx" in entry:
             return True
 
-    return str(data.get("@type", "")).lower().endswith("spdxdocument")
-
-
-def _spdx3_to_spdx2(data: dict[str, Any]) -> dict[str, Any]:
-    """Rewrite an SPDX 3.0 element graph as an SPDX 2.3-shaped document."""
-    elements = _as_list(data.get("@graph")) or _as_list(data.get("elements"))
-    if not elements and data.get("@type"):
-        elements = [data]
-
-    packages: list[dict[str, Any]] = []
-    relationships: list[dict[str, Any]] = []
-    document: dict[str, Any] = {
-        "SPDXID": "SPDXRef-DOCUMENT",
-        "dataLicense": "CC0-1.0",
-        "creationInfo": {},
-    }
-
-    for element in elements:
-        if not isinstance(element, dict):
-            continue
-        kind = str(element.get("@type") or "").lower()
-        nested = _as_list(element.get("relationship")) or _as_list(element.get("relationships"))
-        for relationship in nested:
-            if not isinstance(relationship, dict):
-                continue
-            # A relationship nested in an element omits its subject: it is the
-            # element itself.
-            subject = relationship.get("spdxElementId") or element.get("spdxId") or element.get("SPDXID")
-            relationships.append(_spdx3_relationship_to_spdx2(relationship, subject))
-
-        if kind.endswith("package"):
-            packages.append(_spdx3_package_to_spdx2(element))
-        elif kind.endswith("spdxdocument") or kind.endswith("collection"):
-            document.update(_spdx3_document_to_spdx2(element))
-
-    document["spdxVersion"] = document.get("spdxVersion") or f"SPDX-{_infer_spec_version(data)}"
-    document["packages"] = packages
-    document["relationships"] = relationships
-    return document
-
-
-def _spdx3_relationship_to_spdx2(relationship: dict[str, Any], subject: Any) -> dict[str, Any]:
-    """Map an SPDX 3.0 ``Relationship`` onto the 2.x field vocabulary.
-
-    3.0 spells the endpoints ``from``/``to`` and writes the type in camelCase;
-    2.x spells them ``spdxElementId``/``relatedSpdxElement`` and writes the type
-    in ``UPPER_SNAKE``.  Converting here means everything downstream sees one
-    shape.
-    """
-    converted = dict(relationship)
-    converted["spdxElementId"] = relationship.get("spdxElementId") or relationship.get("from") or subject
-    if "relatedSpdxElement" not in converted and "to" in relationship:
-        converted["relatedSpdxElement"] = relationship["to"]
-    if relationship.get("relationshipType"):
-        converted["relationshipType"] = normalize_relationship_type(relationship["relationshipType"])
-    converted.pop("from", None)
-    converted.pop("to", None)
-    return converted
-
-
-def _spdx3_package_to_spdx2(element: dict[str, Any]) -> dict[str, Any]:
-    """Map an SPDX 3.0 ``Package`` element onto the 2.x package shape."""
-    checksums = _as_list(element.get("checksum")) or _as_list(element.get("checksums"))
-    external_refs = _as_list(element.get("externalRef")) or _as_list(element.get("externalRefs"))
-
-    return {
-        "SPDXID": _text(element.get("spdxId")) or _text(element.get("SPDXID")),
-        "name": _text(element.get("name")),
-        "versionInfo": _text(element.get("packageVersion")) or _text(element.get("versionInfo")),
-        "description": _text(element.get("description")) or _text(element.get("summary")),
-        "supplier": element.get("suppliedBy"),
-        "originator": element.get("originator"),
-        "downloadLocation": _text(element.get("downloadLocation")),
-        "licenseConcluded": _license_value(element.get("licenseConcluded")),
-        "licenseDeclared": _license_value(element.get("licenseDeclared")),
-        "copyrightText": _text(element.get("copyrightText")),
-        "primaryPackagePurpose": _text(element.get("primaryPackagePurpose")),
-        "packageFileName": _text(element.get("packageFileName")),
-        "checksums": checksums,
-        "externalRefs": external_refs,
-    }
-
-
-def _spdx3_document_to_spdx2(element: dict[str, Any]) -> dict[str, Any]:
-    """Map an SPDX 3.0 ``SpdxDocument`` element onto 2.x document fields."""
-    creation = element.get("creationInfo")
-    creation = creation if isinstance(creation, dict) else {}
-
-    creators: list[str] = []
-    for actor in _as_list(creation.get("createdBy")):
-        if isinstance(actor, dict):
-            name = _text(actor.get("name"))
-            if name:
-                kind = "Organization" if str(actor.get("@type", "")).lower().endswith("organization") else "Person"
-                email = _text(actor.get("email"))
-                creators.append(f"{kind}: {name} ({email})" if email else f"{kind}: {name}")
-        elif isinstance(actor, str):
-            creators.append(actor)
-
-    for tool in _as_list(creation.get("createdUsing")):
-        if isinstance(tool, dict):
-            name = _text(tool.get("name"))
-            version = _text(tool.get("version"))
-            if name:
-                creators.append(f"Tool: {name}-{version}" if version else f"Tool: {name}")
-        elif isinstance(tool, str):
-            creators.append(f"Tool: {tool}")
-
-    described = _as_list(element.get("element")) or _as_list(element.get("describes"))
-
-    return {
-        "SPDXID": _text(element.get("spdxId")) or "SPDXRef-DOCUMENT",
-        "name": _text(element.get("name")),
-        "documentNamespace": _text(element.get("elementNamespace")) or _text(element.get("documentNamespace")),
-        "comment": _text(element.get("_comment")) or _text(element.get("comment")),
-        "spdxVersion": _spdx3_spec_version(element),
-        "creationInfo": {
-            "created": creation.get("created"),
-            "creators": creators,
-            "licenseListVersion": _text(creation.get("licenseListVersion")),
-            "comment": _text(creation.get("_comment")) or _text(creation.get("comment")),
-        },
-        "documentDescribes": [ref for ref in (_ref(item) for item in described) if ref],
-    }
-
-
-def _spdx3_spec_version(element: dict[str, Any]) -> str | None:
-    """Return the ``SPDX-x.y`` string implied by an element's context/version."""
-    creation = element.get("creationInfo")
-    creation = creation if isinstance(creation, dict) else {}
-
-    for value in (element.get("specVersion"), creation.get("specVersion")):
-        text = _text(value)
-        if text:
-            return f"SPDX-{normalize_spec_version(text)}"
-
-    context = element.get("@context")
-    if isinstance(context, str):
-        match = re.search(r"spdx\.org/rdf/(\d+\.\d+(?:\.\d+)?)", context)
-        if match:
-            return f"SPDX-{match.group(1)}"
-    return None
+    return str(data.get("type") or data.get("@type") or "").lower().endswith("spdxdocument")
 
 
 # --------------------------------------------------------------------------- #

@@ -211,6 +211,7 @@ def test_workspace_members_and_root_get_licence_and_supplier_from_pyproject(tmp_
     for component in (root, lib):
         assert component.licenses[0].expression == "Apache-2.0"
         assert component.supplier.name == "Acme Ltd"
+        assert component.properties["sbombox:supplier:source"] == "package-metadata"
         assert component.author == "Acme Ltd"
     assert [h.content for h in dep.hashes] == [A]
 
@@ -234,6 +235,7 @@ def test_installed_environment_metadata_is_used_when_the_version_matches(tmp_pat
     httpx_c, rich_c, idna_c = sbom.components
     assert httpx_c.licenses[0].expression == "BSD-3-Clause"
     assert httpx_c.supplier.name == "Tom Christie"
+    assert httpx_c.properties["sbombox:supplier:source"] == "package-metadata"
     assert rich_c.licenses[0].expression == "MIT"
     assert idna_c.licenses == []  # installed idna is another version
     assert details.from_environment == 2
@@ -256,6 +258,7 @@ def test_pypi_fills_what_local_files_do_not(tmp_path: Path) -> None:
     component = sbom.components[0]
     assert component.licenses[0].expression == "BSD-3-Clause"
     assert component.supplier.name == "Tom Christie"
+    assert component.properties["sbombox:supplier:source"] == "registry"
     assert [h.content for h in component.hashes] == [A]
     assert component.description == "The next generation HTTP client."
     assert details.from_registry == 1
@@ -266,9 +269,10 @@ def test_pypi_hash_must_be_one_the_requirements_pin(tmp_path: Path) -> None:
     sbom = _sbom([{"type": "library", "name": "httpx", "version": "0.28.1", "purl": "pkg:pypi/httpx@0.28.1"}])
     files = [{"packagetype": "sdist", "digests": {"sha256": D}}]
     client = _client({"https://pypi.org/pypi/httpx/0.28.1/json": _pypi({"license": "MIT"}, files)})
-    complete_python_sbom(sbom, tmp_path, registry=True, client=client)
+    details = complete_python_sbom(sbom, tmp_path, registry=True, client=client)
     assert sbom.components[0].hashes == []
-    assert sbom.components[0].licenses[0].expression == "MIT"
+    assert sbom.components[0].licenses == []  # none of the pinned files is on PyPI: this is another package
+    assert details.mismatched == ["httpx 0.28.1"]
 
 
 def test_pypi_is_not_asked_about_private_or_workspace_packages(tmp_path: Path) -> None:
@@ -291,7 +295,7 @@ def test_pypi_names_are_escaped(tmp_path: Path) -> None:
 
 
 def test_an_unreachable_pypi_stops_after_the_first_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(py, "PYPI_WORKERS", 1)
+    monkeypatch.setattr("sbombox_core.enrich.client.DEFAULT_HOST_LIMIT", 1)
     calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -396,7 +400,7 @@ def test_workspace_member_is_exported_from_the_workspace_root(tmp_path: Path) ->
     doc = json.loads(serialize_sbom(result.sbom, "cyclonedx-1.6"))
     assert doc["metadata"]["component"]["name"] == "app"
     lib = next(c for c in doc["components"] if c["name"] == "lib")
-    assert lib["licenses"] == [{"expression": "Apache-2.0"}]
+    assert lib["licenses"] == [{"expression": "Apache-2.0", "acknowledgement": "declared"}]
     assert lib["supplier"] == {"name": "Acme Ltd"}
     assert lib["author"] == "Acme Ltd"
     dep = next(c for c in doc["components"] if c["name"] == "httpx")

@@ -37,8 +37,11 @@ from sbombox_core.generate import (
     _is_available,
     _resolve_command,
 )
+from sbombox_core.generate.document import DocumentInfo, describe_document
 from sbombox_core.model.common import Hash
 from sbombox_core.model.component import Component, ComponentType
+from sbombox_core.util.purl import parse_purl
+from sbombox_core.util.supplier import SOURCE_PUBLISHER, fill_supplier
 
 if TYPE_CHECKING:
     from sbombox_core.model.sbom import Sbom
@@ -49,6 +52,8 @@ __all__ = ["IMAGE_GENERATORS", "generate_image", "plan_image_generators"]
 IMAGE_GENERATORS: tuple[str, ...] = ("buildx-attestation", "syft")
 #: Platform picked from a multi-platform image when none is given.
 DEFAULT_PLATFORM = "linux/amd64"
+#: purl types of operating-system packages.
+_OS_PACKAGE_TYPES = frozenset({"apk", "deb", "rpm"})
 
 _DIGEST = re.compile(r"^Digest:\s+(sha256:[0-9a-f]{64})\s*$", re.MULTILINE)
 
@@ -70,7 +75,9 @@ def plan_image_generators() -> list[str]:
     return chosen or list(IMAGE_GENERATORS)
 
 
-def generate_image(ref: str, fmt: str = "cyclonedx-1.6", platform: str | None = None) -> GenerationResult:
+def generate_image(
+    ref: str, fmt: str = "cyclonedx-1.6", platform: str | None = None, document: DocumentInfo | None = None
+) -> GenerationResult:
     """Generate an SBOM for the container image ``ref``.
 
     Args:
@@ -79,6 +86,7 @@ def generate_image(ref: str, fmt: str = "cyclonedx-1.6", platform: str | None = 
             the caller serialises the result.
         platform: For multi-platform images, e.g. ``linux/arm64``. Default
             ``linux/amd64``.
+        document: What the user configured about the SBOM itself.
 
     Raises:
         RuntimeError: when no generator could produce an SBOM. The message
@@ -101,6 +109,8 @@ def generate_image(ref: str, fmt: str = "cyclonedx-1.6", platform: str | None = 
             errors.append(str(exc))
             continue
         _describe_image(sbom, ref, _digest(ref), source=name)
+        _fill_os_suppliers(sbom)
+        describe_document(sbom, document, None, phase="post-build")
         return GenerationResult(sbom=sbom, generator=_LABELS[name], ecosystems=["container"])
 
     if errors:
@@ -180,6 +190,7 @@ def _from_syft(ref: str, fmt: str, platform: str | None) -> Sbom:
         # setting from the user.
         env = {**os.environ}
         env.setdefault("SYFT_FILE_METADATA_SELECTION", "none")
+        env.setdefault("SYFT_CHECK_FOR_APP_UPDATE", "false")
         try:
             _run(args, capture_output=True, check=True, timeout=900, env=env)
         except subprocess.CalledProcessError as exc:
@@ -257,6 +268,14 @@ def _describe_image(sbom: Sbom, ref: str, digest: str | None, source: str) -> No
     sbom.metadata.properties["sbombox:image:source"] = source
     if digest:
         sbom.metadata.properties["sbombox:image:digest"] = digest
+
+
+def _fill_os_suppliers(sbom: Sbom) -> None:
+    """Name the supplier of OS packages: syft puts their maintainer or vendor in ``publisher`` only."""
+    for component in sbom.components:
+        parsed = parse_purl(component.purl) if component.purl else None
+        if parsed is not None and parsed.type in _OS_PACKAGE_TYPES:
+            fill_supplier(component, component.publisher, SOURCE_PUBLISHER)
 
 
 def _json_or_none(raw: bytes | str | None) -> Any:

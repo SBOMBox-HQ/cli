@@ -11,6 +11,7 @@ from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 console = Console()
 
@@ -28,18 +29,24 @@ def check(
     from sbombox_core.serialize import serialize_sbom
 
     from sbombox_cli.commands.generate import describe_generation
+    from sbombox_cli.config import ConfigError, document_info
 
     if profile:
         from sbombox_cli.commands.compliance import known_profile
 
         profile = known_profile(profile)
     root = directory.resolve()
+    try:
+        document = document_info(Path.cwd(), root)
+    except ConfigError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=2) from exc
     ecosystems = detect_ecosystem(root)
     if ecosystems == ["generic"]:
         console.print("[yellow]sbombox check:[/yellow] no package manifest found, nothing to check.")
         return
     try:
-        generated = generate_with_report(root, ecosystems, "cyclonedx-1.6")
+        generated = generate_with_report(root, ecosystems, "cyclonedx-1.6", document=document)
         content = serialize_sbom(generated.sbom, "cyclonedx-1.6")
     except Exception as exc:
         console.print(f"[red]sbombox check: could not generate an SBOM:[/red] {exc}")

@@ -11,7 +11,6 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 from sbombox_core import load
-from sbombox_core.generate import complete as completion
 from sbombox_core.generate import detect_ecosystem, generate_with_report, missing_lockfiles
 from sbombox_core.generate.complete import complete_sbom
 from sbombox_core.generate.lockfiles import manifest_root, read_lockfiles
@@ -349,7 +348,11 @@ def test_mix_lock_outer_checksum_and_dependencies(tmp_path: Path) -> None:
         },
     )
     [lock] = read_lockfiles(tmp_path, ["hex"])
-    assert [p.name for p in lock.packages] == ["decimal", "jason"]
+    assert [(p.name, p.origins) for p in lock.packages] == [
+        ("decimal", ["hexpm"]),
+        ("jason", ["hexpm"]),
+        ("local", ["elsewhere"]),
+    ]
     assert lock.resolve("decimal").hashes[0].content == A
     assert lock.resolve("jason").requires == [("decimal", None)]
     assert manifest_root(tmp_path, ["hex"]).name == "demo"
@@ -646,6 +649,7 @@ def test_composer_licences_and_authors_from_the_lockfile(tmp_path: Path) -> None
     monolog, psr = doc["components"]
     assert monolog["licenses"] == [{"expression": "MIT AND Apache-2.0"}]
     assert monolog["supplier"] == {"name": "Jordi Boggiano"} and monolog["author"] == "Jordi Boggiano"
+    assert {"name": "sbombox:supplier:source", "value": "lockfile"} in monolog["properties"]
     assert psr["licenses"] == [{"license": {"name": "proprietary"}}]
     assert doc["metadata"]["component"]["name"] == "acme/demo"
     graph = {d["ref"]: d.get("dependsOn", []) for d in doc["dependencies"]}
@@ -761,6 +765,90 @@ def test_registries_fill_licence_supplier_author_and_hash(tmp_path: Path) -> Non
     assert c["http"].licenses[0].expression == "BSD-3-Clause" and c["http"].publisher == "dart.dev"
     assert c["github.com/google/uuid"].supplier.name == "google"
     assert details.from_registry == 6 and details.registry_error is None
+    assert {name: c[name].properties["sbombox:supplier:source"] for name in c} == {
+        "rack": "registry",
+        "serde": "repository-owner",
+        "guava": "repository-owner",
+        "Serilog": "registry",
+        "http": "registry",
+        "github.com/google/uuid": "repository-owner",
+    }
+    assert (details.with_supplier, details.inferred_supplier) == (6, 3)
+
+
+def test_module_path_and_home_page_suppliers_are_marked_as_inferred(tmp_path: Path) -> None:
+    sbom = _sbom(
+        str(tmp_path),
+        [
+            _lib("k8s.io/api", "v0.31.0", "pkg:golang/k8s.io/api@v0.31.0"),
+            _lib("zlib", "1.3.1", "pkg:conan/zlib@1.3.1"),
+        ],
+    )
+    recipes = "https://raw.githubusercontent.com/conan-io/conan-center-index/master/recipes/zlib/"
+    client = _registry(
+        {
+            recipes + "config.yml": 'versions:\n  "1.3.1":\n    folder: all\n',
+            recipes + "all/conanfile.py": 'class Zlib:\n    license = "Zlib"\n    homepage = "https://zlib.net"\n',
+        }
+    )
+    details = complete_sbom(sbom, tmp_path, ["golang", "conan"], registry=True, client=client)
+    c = _by_name(sbom)
+    assert (c["k8s.io/api"].supplier.name, c["zlib"].supplier.name) == ("k8s.io", "zlib.net")
+    assert c["k8s.io/api"].properties["sbombox:supplier:source"] == "module-path"
+    assert c["zlib"].properties["sbombox:supplier:source"] == "homepage"
+    assert (details.with_supplier, details.inferred_supplier) == (2, 2)
+
+
+def test_npm_author_and_maintainer_usernames_are_told_apart(tmp_path: Path) -> None:
+    sbom = _sbom(
+        str(tmp_path),
+        [_lib("lodash", "4.17.21", "pkg:npm/lodash@4.17.21"), _lib("ms", "2.1.3", "pkg:npm/ms@2.1.3")],
+    )
+    client = _registry(
+        {
+            "https://registry.npmjs.org/lodash/": {
+                "author": {"name": "John-David Dalton"},
+                "maintainers": [{"name": "jdalton"}],
+            },
+            "https://registry.npmjs.org/ms/": {"maintainers": [{"name": "leo"}, {"name": "rauchg"}]},
+        }
+    )
+    details = complete_sbom(sbom, tmp_path, ["npm"], registry=True, client=client)
+    c = _by_name(sbom)
+    assert (c["lodash"].supplier.name, c["ms"].supplier.name) == ("John-David Dalton", "leo, rauchg")
+    assert c["lodash"].properties["sbombox:supplier:source"] == "registry"
+    assert c["ms"].properties["sbombox:supplier:source"] == "registry-maintainers"
+    assert details.inferred_supplier == 0  # the registry does name these accounts
+
+
+def test_a_supplier_already_in_the_sbom_is_neither_changed_nor_labelled(tmp_path: Path) -> None:
+    lib = {**_lib("serde", "1.0.203", "pkg:cargo/serde@1.0.203"), "supplier": {"name": "Acme"}}
+    client = _registry(
+        {
+            "https://api.deps.dev/v3/systems/cargo/": {
+                "licenses": ["MIT"],
+                "links": [{"label": "SOURCE_REPO", "url": "https://github.com/serde-rs/serde"}],
+            }
+        }
+    )
+    sbom = _sbom(str(tmp_path), [lib])
+    details = complete_sbom(sbom, tmp_path, ["cargo"], registry=True, client=client)
+    [serde] = sbom.components
+    assert serde.licenses and serde.supplier.name == "Acme" and serde.supplier.url == []
+    assert "sbombox:supplier:source" not in serde.properties and details.inferred_supplier == 0
+
+
+def test_inferred_suppliers_are_marked_in_both_output_formats(tmp_path: Path) -> None:
+    sbom = _sbom(str(tmp_path), [_lib("k8s.io/api", "v0.31.0", "pkg:golang/k8s.io/api@v0.31.0")])
+    complete_sbom(sbom, tmp_path, ["golang"], registry=True, client=_registry({}))
+    [cdx] = json.loads(serialize_sbom(sbom, "cyclonedx-1.6"))["components"]
+    assert {"name": "sbombox:supplier:source", "value": "module-path"} in cdx["properties"]
+    packages = json.loads(serialize_sbom(sbom, "spdx-2.3"))["packages"]
+    [spdx] = [p for p in packages if p["name"] == "k8s.io/api"]
+    assert spdx["supplier"] == "Organization: k8s.io"
+    assert spdx["comment"] == "Supplier inferred from the host in the module path."
+    sbom.components[0].properties["sbombox:supplier:source"] = "registry"
+    assert "comment" not in json.dumps(json.loads(serialize_sbom(sbom, "spdx-2.3"))["packages"])
 
 
 def test_registry_names_are_escaped(tmp_path: Path) -> None:
@@ -784,8 +872,8 @@ def test_private_and_unversioned_packages_are_not_looked_up(tmp_path: Path) -> N
     assert seen == []
 
 
-def test_an_unreachable_network_stops_after_the_first_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(completion, "REGISTRY_WORKERS", 1)
+def test_without_a_network_each_host_is_tried_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("sbombox_core.enrich.client.HOST_LIMITS", {"hex.pm": 1, "api.deps.dev": 1})
     calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -796,15 +884,90 @@ def test_an_unreachable_network_stops_after_the_first_failure(tmp_path: Path, mo
     details = complete_sbom(
         sbom, tmp_path, ["gem"], registry=True, client=httpx.Client(transport=httpx.MockTransport(handler))
     )
-    assert len(calls) == 1 and details.registry_error and "offline" in details.registry_error
+    assert len(calls) == 2 and details.registry_error and "offline" in details.registry_error
+    assert details.unreachable == []
 
 
-def test_a_rate_limited_host_is_not_asked_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(completion, "REGISTRY_WORKERS", 1)
+def test_one_silent_registry_does_not_cost_the_others_their_answers(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "hex.pm":
+            raise httpx.ConnectTimeout("slow")
+        if request.url.host == "rubygems.org":
+            return httpx.Response(200, json={"licenses": ["MIT"], "authors": "Someone"})
+        return httpx.Response(404)
+
+    sbom = _sbom(str(tmp_path), [_lib("p", "1.0.0", "pkg:hex/p@1.0.0"), _lib("g", "1.0.0", "pkg:gem/g@1.0.0")])
+    details = complete_sbom(
+        sbom, tmp_path, ["hex", "gem"], registry=True, client=httpx.Client(transport=httpx.MockTransport(handler))
+    )
+    assert [bool(c.licenses) for c in sbom.components] == [False, True]
+    assert (details.registry_error, details.unreachable) == (None, ["hex.pm"])
+
+
+def test_a_host_that_keeps_refusing_is_left_and_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("sbombox_core.enrich.client.HOST_LIMITS", {"hex.pm": 1})
+    monkeypatch.setattr("sbombox_core.enrich.client.BACKOFF", 0.001)
     seen: list[str] = []
     sbom = _sbom(str(tmp_path), [_lib(f"p{i}", "1.0.0", f"pkg:hex/p{i}@1.0.0") for i in range(4)])
     details = complete_sbom(sbom, tmp_path, ["hex"], registry=True, client=_registry({"https://hex.pm/": 429}, seen))
-    assert len(seen) == 1 and details.throttled == ["hex.pm"]
+    assert len(seen) == 3 and details.throttled == ["hex.pm"] and details.slowed == []
+
+
+def test_facts_from_one_host_survive_another_refusing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("sbombox_core.enrich.client.BACKOFF", 0.001)
+    sbom = _sbom(str(tmp_path), [_lib("rack", "3.0.11", "pkg:gem/rack@3.0.11")])
+    client = _registry(
+        {"https://api.deps.dev/v3/systems/rubygems/packages/rack/": {"licenses": ["MIT"]}, "https://rubygems.org/": 429}
+    )
+    details = complete_sbom(sbom, tmp_path, ["gem"], registry=True, client=client)
+    assert sbom.components[0].licenses[0].expression == "MIT" and details.throttled == ["rubygems.org"]
+
+
+@pytest.mark.parametrize(
+    ("npm", "deps_dev", "licence", "asked"),
+    [
+        ({"license": "MIT"}, ["ISC"], "MIT", 1),
+        ({"license": "(MIT OR CC0-1.0)"}, ["ISC"], "MIT OR CC0-1.0", 1),
+        ({"license": {"type": "MIT"}}, ["ISC"], "MIT", 1),
+        ({"licenses": [{"type": "MIT", "url": "x"}]}, ["non-standard"], "MIT", 1),
+        ({"license": "Apache 2.0"}, ["Apache-2.0"], "Apache-2.0", 2),
+        ({"licenses": [{"type": "MIT"}, {"type": "Apache2"}]}, ["MIT"], "MIT", 2),
+        ({"licenses": [{"type": "MIT"}, {"type": "ISC"}]}, ["MIT"], "MIT OR ISC", 1),
+        ({"license": "NONE"}, ["MIT"], "MIT", 2),
+        ({}, ["MIT"], "MIT", 2),
+        ({"license": "SEE LICENSE IN x"}, ["non-standard"], "SEE LICENSE IN x", 2),
+        (404, ["MIT"], "MIT", 2),
+    ],
+)
+def test_npm_is_asked_first_and_deps_dev_only_for_what_is_missing(
+    tmp_path: Path, npm: Any, deps_dev: list[str], licence: str, asked: int
+) -> None:
+    seen: list[str] = []
+    lib = {**_lib("a", "1.0.0", "pkg:npm/a@1.0.0"), "supplier": {"name": "Acme"}}
+    sbom = _sbom(str(tmp_path), [lib])
+    client = _registry(
+        {"https://registry.npmjs.org/a/1.0.0": npm, "https://api.deps.dev/v3/systems/npm/": {"licenses": deps_dev}},
+        seen,
+    )
+    complete_sbom(sbom, tmp_path, ["npm"], registry=True, client=client)
+    [choice] = sbom.components[0].licenses
+    assert (choice.expression or choice.license.name) == licence
+    assert len(seen) == asked and seen[0].startswith("https://registry.npmjs.org/")
+
+
+def test_npm_without_author_or_maintainers_takes_the_repository_owner(tmp_path: Path) -> None:
+    sbom = _sbom(str(tmp_path), [_lib("a", "1.0.0", "pkg:npm/a@1.0.0")])
+    link = {"label": "SOURCE_REPO", "url": "https://github.com/acme/a"}
+    client = _registry(
+        {
+            "https://registry.npmjs.org/a/1.0.0": {"license": "MIT"},
+            "https://api.deps.dev/v3/systems/npm/": {"licenses": ["ISC"], "links": [link]},
+        }
+    )
+    complete_sbom(sbom, tmp_path, ["npm"], registry=True, client=client)
+    [a] = sbom.components
+    assert (a.supplier.name, a.licenses[0].expression) == ("acme", "MIT")
+    assert a.properties["sbombox:supplier:source"] == "repository-owner"
 
 
 def test_without_registry_nothing_is_fetched(tmp_path: Path) -> None:

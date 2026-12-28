@@ -25,9 +25,10 @@ from urllib.parse import quote
 import httpx
 
 from sbombox_core.enrich.pypi_metadata import apply_metadata, metadata_from_pypi_json, sdist_sha256
-from sbombox_core.model.common import Hash, LicenseChoice, Supplier
+from sbombox_core.model.common import Hash, LicenseChoice
 from sbombox_core.model.component import Component
 from sbombox_core.util.purl import parse_purl
+from sbombox_core.util.supplier import SOURCE_REGISTRY, SOURCE_REGISTRY_MAINTAINERS, fill_supplier
 
 __all__ = ["enrich_component", "enrich_sbom", "ADAPTERS"]
 
@@ -165,9 +166,9 @@ def _enrich_npm(component: Component, parsed: Any, client: Any = None) -> Compon
         if component.supplier is None:
             author = data.get("author")
             if isinstance(author, dict) and author.get("name"):
-                component.supplier = Supplier(name=author["name"])
+                fill_supplier(component, author["name"], SOURCE_REGISTRY)
             elif isinstance(author, str):
-                component.supplier = Supplier(name=author)
+                fill_supplier(component, author, SOURCE_REGISTRY)
 
         if not component.licenses and data.get("license"):
             lic = data["license"]
@@ -215,7 +216,7 @@ def _enrich_crates(component: Component, parsed: Any, client: Any = None) -> Com
             if not name:
                 name = crate.get("created_by")
             if name:
-                component.supplier = Supplier(name=name)
+                fill_supplier(component, name, SOURCE_REGISTRY_MAINTAINERS)
     except Exception as exc:
         _log.warning("crates.io enrichment failed for %s: %s", component.name, exc)
     finally:
@@ -323,7 +324,7 @@ def _enrich_ecosystems(component: Component, parsed: Any, client: Any = None) ->
                 first = maintainers[0]
                 name = first.get("name") if isinstance(first, dict) else str(first)
                 if name:
-                    component.supplier = Supplier(name=name)
+                    fill_supplier(component, name, SOURCE_REGISTRY_MAINTAINERS)
     except Exception as exc:
         _log.warning("ecosyste.ms enrichment failed for %s: %s", component.name, exc)
     finally:

@@ -123,3 +123,24 @@ def test_normalize_preserves_component_count():
     normalised = normalize(sbom)
 
     assert len(normalised.components) == original_count
+
+
+def test_normalize_fills_a_missing_supplier_and_says_from_which_field():
+    """Author first, then publisher; an existing supplier is kept and not labelled."""
+    base = {"type": "library", "version": "1"}
+    sbom = _sbom_from_fixture(
+        {
+            **CDX_JSON,
+            "components": [
+                {**base, "name": "a", "author": "Ann", "publisher": "Pub"},
+                {**base, "name": "b", "publisher": "Pub"},
+                {**base, "name": "c", "publisher": "Pub", "supplier": {"name": "Acme"}},
+                {**base, "name": "d"},
+            ],
+        }
+    )
+    a, b, c, d = normalize(sbom).components
+    assert (a.supplier.name, a.properties) == ("Ann", {"sbombox:supplier:source": "author"})
+    assert (b.supplier.name, b.properties) == ("Pub", {"sbombox:supplier:source": "publisher"})
+    assert (c.supplier.name, c.properties) == ("Acme", {})
+    assert d.supplier is None and d.properties == {}

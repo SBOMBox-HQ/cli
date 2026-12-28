@@ -174,6 +174,8 @@ class LicenseChoice(BaseModel):
 
     license: License | None = None  # noqa: A003
     expression: str | None = None
+    #: ``declared`` (its authors say so) or ``concluded`` (found by analysis), of an expression.
+    acknowledgement: str | None = None
 
     @model_validator(mode="before")
     @classmethod

@@ -20,6 +20,8 @@ from typing import Any
 
 from sbombox_core.model.common import Hash, License, LicenseChoice, Supplier
 from sbombox_core.util.licenses import is_valid_spdx_license, normalize_license_expression
+from sbombox_core.util.links import add_source_link, repository_url
+from sbombox_core.util.supplier import SOURCE_REGISTRY, fill_supplier
 
 __all__ = [
     "apply_metadata",
@@ -88,7 +90,20 @@ def metadata_from_pypi_json(info: dict[str, Any]) -> dict[str, Any]:
         "author_email": info.get("author_email"),
         "maintainer": info.get("maintainer"),
         "maintainer_email": info.get("maintainer_email"),
+        "source_repo": _source_link(info.get("project_urls")),
     }
+
+
+def _source_link(links: Any) -> str | None:
+    """The repository among a project's links, by the labels PyPI knows; labels are free text."""
+    if not isinstance(links, dict):
+        return None
+    by_label = {re.sub(r"[^a-z]", "", k.lower()): v for k, v in links.items() if isinstance(k, str)}
+    for label in ("source", "sourcecode", "repository", "code", "github", "gitlab"):
+        if found := repository_url(by_label.get(label)):
+            return found
+    homepage = repository_url(by_label.get("homepage"))
+    return homepage if homepage and re.match(r"https://(github\.com|gitlab\.com|bitbucket\.org)/", homepage) else None
 
 
 def metadata_license(meta: dict[str, Any]) -> LicenseChoice | None:
@@ -128,8 +143,11 @@ def metadata_people(meta: dict[str, Any]) -> tuple[Supplier | None, str | None]:
     return (Supplier(name=supplier_name) if supplier_name else None), authors
 
 
-def apply_metadata(component: Any, meta: dict[str, Any]) -> bool:
-    """Fill ``component``'s missing licence, supplier and author from ``meta``; True if any was added."""
+def apply_metadata(component: Any, meta: dict[str, Any], source: str = SOURCE_REGISTRY) -> bool:
+    """Fill ``component``'s missing licence, supplier and author from ``meta``; True if any was added.
+
+    ``source`` is recorded as where the supplier came from.
+    """
     changed = False
     if not component.licenses:
         choice = metadata_license(meta)
@@ -137,11 +155,12 @@ def apply_metadata(component: Any, meta: dict[str, Any]) -> bool:
             component.licenses = [choice]
             changed = True
     supplier, author = metadata_people(meta)
-    if supplier is not None and not (component.supplier and component.supplier.name):
-        component.supplier = supplier
+    if supplier is not None and fill_supplier(component, supplier.name, source):
         changed = True
     if author and not component.author:
         component.author = author
+        changed = True
+    if add_source_link(component, meta.get("source_repo")):
         changed = True
     return changed
 

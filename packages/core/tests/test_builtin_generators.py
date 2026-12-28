@@ -5,6 +5,7 @@ import base64
 import json
 import subprocess
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -222,6 +223,176 @@ def test_pnpm_hashes_are_filled_from_the_lockfile(tmp_path: Path) -> None:
     digests = {c.name: c.hashes[0].content for c in result.sbom.components}
     assert digests["ms"] == base64.b64decode(plain).hex()
     assert digests["pkg"] == base64.b64decode(scoped).hex()
+
+
+_SYFT_CDX = {**_NPM_CDX, "metadata": {"component": {"type": "file", "name": "/work/demo"}}}
+
+
+def _generate_with_syft(root: Path, version: tuple[int, ...] | None, *tools: str, error: bytes = b"") -> list[str]:
+    """Generate with ``tools`` and syft installed, the first at ``version``; what was passed over."""
+
+    def run(cmd, **kwargs):
+        if cmd[0] != "syft":
+            raise subprocess.CalledProcessError(1, cmd, stderr=error)
+        _out(cmd).write_text(json.dumps(_SYFT_CDX))
+        return MagicMock(returncode=0)
+
+    with (
+        patch("sbombox_core.generate.subprocess.run", side_effect=run),
+        patch("sbombox_core.generate._resolve_command", side_effect=_available("syft", *tools)),
+        patch("sbombox_core.generate._tool_version", return_value=version),
+    ):
+        result = generate_with_report(root, ["npm"])
+    assert result.generator == "syft"
+    return result.passed_over
+
+
+def _pnpm_project(root: Path, manifest: str = '{"name": "demo"}') -> Path:
+    (root / "package.json").write_text(manifest)
+    (root / "pnpm-lock.yaml").write_text(_PNPM_LOCK % (_sha512_b64(b"a"), _sha512_b64(b"b")))
+    return root
+
+
+@pytest.mark.parametrize(
+    ("manifest", "version", "tools", "sentence"),
+    [
+        ('{"packageManager": "pnpm@10.33.4+sha512.abc"}', (10, 33, 4), ["pnpm"],
+         "pnpm sbom was not used: it needs pnpm 11.1 or later, and package.json pins pnpm 10.33.4."),
+        ('{"packageManager": "pnpm@11.2.0"}', (10, 0, 0), ["pnpm"],
+         "pnpm sbom was not used: it needs pnpm 11.1 or later, and pnpm 10.0.0 is installed."),
+        ("[" * 100_000, None, ["pnpm"],
+         "pnpm sbom was not used: it needs pnpm 11.1 or later, "
+         "and the installed version could not be read."),
+        ("{}", None, [], "pnpm sbom was not used: pnpm is not installed."),
+    ],
+)
+def test_a_passed_over_builtin_command_is_explained(
+    tmp_path: Path, manifest: str, version: tuple[int, ...] | None, tools: list[str], sentence: str
+) -> None:
+    # One sentence, although two forms of the command were in the plan.
+    assert _generate_with_syft(_pnpm_project(tmp_path, manifest), version, *tools) == [sentence]
+
+
+def test_a_failed_builtin_command_is_explained(tmp_path: Path) -> None:
+    error = b"npm error code EINVALIDPURLTYPE\nnpm error Invalid type \"range\" of package \"demo@\".\nnpm error log"
+    assert _generate_with_syft(_npm_project(tmp_path), (12, 2, 0), "npm", error=error) == [
+        'npm sbom was not used because it failed: Invalid type "range" of package "demo@".'
+    ]
+
+
+def test_an_empty_builtin_sbom_is_explained(tmp_path: Path) -> None:
+    empty = {"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": []}
+
+    def run(cmd, **kwargs):
+        _out(cmd).write_text(json.dumps(_SYFT_CDX if cmd[0] == "syft" else empty))
+        return MagicMock(returncode=0)
+
+    with (
+        patch("sbombox_core.generate.subprocess.run", side_effect=run),
+        patch("sbombox_core.generate._resolve_command", side_effect=_available("pnpm", "syft")),
+        patch("sbombox_core.generate._tool_version", return_value=(12, 0, 0)),
+    ):
+        result = generate_with_report(_pnpm_project(tmp_path), ["npm"])
+    assert result.passed_over == ["pnpm sbom was not used because it produced an SBOM with no components."]
+
+
+def test_nothing_is_passed_over_when_another_form_of_the_command_works(tmp_path: Path) -> None:
+    def run(cmd, **kwargs):
+        if "--lockfile-only" not in cmd:
+            raise subprocess.CalledProcessError(1, cmd, stderr=b"store is empty")
+        _out(cmd).write_text(json.dumps(_NPM_CDX))
+        return MagicMock(returncode=0)
+
+    with (
+        patch("sbombox_core.generate.subprocess.run", side_effect=run),
+        patch("sbombox_core.generate._resolve_command", side_effect=_available("pnpm", "syft")),
+        patch("sbombox_core.generate._tool_version", return_value=(12, 0, 0)),
+    ):
+        result = generate_with_report(_pnpm_project(tmp_path), ["npm"])
+    assert result.generator == "pnpm sbom --lockfile-only" and result.passed_over == []
+
+
+@pytest.mark.parametrize(
+    ("pin", "generator", "passed_over"),
+    [
+        ("pnpm@11.13.1", "pnpm sbom", []),
+        ("pnpm@10.33.4", "syft",
+         ["pnpm sbom was not used: it needs pnpm 11.1 or later, and package.json pins pnpm 10.33.4."]),
+        (None, "syft",
+         ["pnpm sbom was not used: it needs pnpm 11.1 or later, and the installed version could not be read."]),
+    ],
+)
+def test_a_slow_version_check_uses_the_pinned_version(
+    tmp_path: Path, pin: str | None, generator: str, passed_over: list[str]
+) -> None:
+    """pnpm downloads the pinned version before it answers; a slow network must not change the generator."""
+    from sbombox_core.generate import _version_of
+
+    checks = 0
+
+    def run(cmd, *, timeout=None, **kwargs):
+        nonlocal checks
+        if cmd[1] == "--version":
+            checks += 1
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        _out(cmd).write_text(json.dumps(_SYFT_CDX if cmd[0] == "syft" else _NPM_CDX))
+        return MagicMock(returncode=0)
+
+    project = _pnpm_project(tmp_path, json.dumps({"name": "demo", **({"packageManager": pin} if pin else {})}))
+    _version_of.cache_clear()
+    try:
+        with (
+            patch("sbombox_core.generate.subprocess.run", side_effect=run),
+            patch("sbombox_core.generate._resolve_command", side_effect=_available("pnpm", "syft")),
+        ):
+            result = generate_with_report(project, ["npm"])
+    finally:
+        _version_of.cache_clear()
+    assert (result.generator, result.passed_over) == (generator, passed_over)
+    assert checks == 1
+
+
+def test_a_command_that_hangs_is_not_tried_in_another_form(tmp_path: Path) -> None:
+    ran: list[str] = []
+
+    def run(cmd, *, timeout=None, **kwargs):
+        ran.append(cmd[0])
+        if cmd[0] == "pnpm":
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        _out(cmd).write_text(json.dumps(_SYFT_CDX))
+        return MagicMock(returncode=0)
+
+    with (
+        patch("sbombox_core.generate.subprocess.run", side_effect=run),
+        patch("sbombox_core.generate._resolve_command", side_effect=_available("pnpm", "syft")),
+        patch("sbombox_core.generate._tool_version", return_value=(12, 0, 0)),
+    ):
+        result = generate_with_report(_pnpm_project(tmp_path), ["npm"])
+    assert ran == ["pnpm", "syft"]
+    assert result.generator == "syft" and result.passed_over[0].startswith("pnpm sbom was not used because it failed:")
+
+
+def test_the_version_is_asked_in_the_project(tmp_path: Path) -> None:
+    """pnpm answers with the version package.json pins, but only inside the project."""
+    from sbombox_core.generate import _tool_version, _version_of
+
+    seen: list[Any] = []
+
+    def run(cmd, *, cwd=None, **kwargs):
+        seen.append(cwd)
+        return MagicMock(stdout=b"10.33.4\n" if cwd == tmp_path else b"12.31.0\n")
+
+    _version_of.cache_clear()
+    try:
+        with (
+            patch("sbombox_core.generate.subprocess.run", side_effect=run),
+            patch("sbombox_core.generate._resolve_command", side_effect=_available("pnpm")),
+        ):
+            assert _tool_version("pnpm") == (12, 31, 0)
+            assert _tool_version("pnpm", tmp_path) == (10, 33, 4)
+    finally:
+        _version_of.cache_clear()
+    assert seen == [None, tmp_path]
 
 
 def test_uv_sdist_hashes_are_promoted(tmp_path: Path) -> None:

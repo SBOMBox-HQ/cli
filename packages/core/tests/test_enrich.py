@@ -73,6 +73,7 @@ class TestEnrichPypi:
         assert result.description == "HTTP for humans"
         assert result.supplier is not None
         assert result.supplier.name == "Kenneth Reitz"
+        assert result.properties["sbombox:supplier:source"] == "registry"
         assert len(result.licenses) == 1
         assert result.licenses[0].expression == "Apache-2.0"
         assert len(result.hashes) == 1
@@ -114,6 +115,7 @@ class TestEnrichNpm:
         assert result.description == "Lodash modular utilities"
         assert result.supplier is not None
         assert result.supplier.name == "John-David Dalton"
+        assert result.properties["sbombox:supplier:source"] == "registry"
         assert len(result.licenses) == 1
         assert result.licenses[0].expression == "MIT"
         assert len(result.hashes) == 1
@@ -158,6 +160,7 @@ class TestEnrichCrates:
         assert result.description == "A serialization framework"
         assert result.supplier is not None
         assert result.supplier.name == "dtolnay"
+        assert result.properties["sbombox:supplier:source"] == "registry-maintainers"
         assert len(result.licenses) == 1
         assert result.licenses[0].expression == "MIT OR Apache-2.0"
 

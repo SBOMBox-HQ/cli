@@ -76,7 +76,7 @@ def test_generate_image_writes_the_sbom(tmp_path: Path, monkeypatch) -> None:
     }))
     seen = {}
 
-    def fake(ref, fmt, platform=None):
+    def fake(ref, fmt, platform=None, document=None):
         seen.update(ref=ref, fmt=fmt, platform=platform)
         return GenerationResult(sbom=sbom, generator="syft", ecosystems=["container"])
 

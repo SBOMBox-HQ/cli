@@ -20,8 +20,7 @@ Usage::
 
 from __future__ import annotations
 
-import base64
-import contextlib
+import json
 import os
 import re
 import secrets
@@ -32,11 +31,37 @@ import tomllib
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from sbombox_core.generate.complete import CompletionDetails, complete_sbom
-from sbombox_core.generate.python import PythonDetails, UvProject, complete_python_sbom, find_uv_project
+from packageurl import PackageURL
+
+from sbombox_core.generate.complete import (
+    UNMARKED,
+    CompletionDetails,
+    complete_sbom,
+    drop_development,
+    lockfiles_of_packages,
+    state_licenses,
+)
+from sbombox_core.generate.document import DocumentInfo, describe_document
+from sbombox_core.generate.lockfiles import JAVA_BUILDS, MAX_MANIFEST_BYTES, NESTED_DEPTH, NOT_THE_PRODUCT, TEST_FOLDERS, _dict, _json, _str
+from sbombox_core.generate.native import is_native
+from sbombox_core.generate.python import (
+    PythonDetails,
+    UvProject,
+    _read_text,
+    complete_python_sbom,
+    find_uv_project,
+)
+from sbombox_core.generate.sources import PackageSources, ProjectFiles
+from sbombox_core.model.component import Component, ComponentType
 from sbombox_core.model.sbom import Sbom
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+    from datetime import datetime
+
+    from sbombox_core.enrich.cache import LookupCache
 
 __all__ = [
     "BUILTIN_GENERATORS",
@@ -59,6 +84,7 @@ BUILTIN_GENERATORS: dict[str, tuple[str, ...]] = {
     "npm": ("npm-sbom", "pnpm-sbom", "pnpm-sbom-lockfile"),
     "pypi": ("uv-cyclonedx",),
 }
+_BUILTIN_NAMES = frozenset(name for names in BUILTIN_GENERATORS.values() for name in names)
 #: Environment variable that forces the generator order, e.g.
 #: ``SBOMBOX_GENERATOR=cyclonedx-npm`` or ``SBOMBOX_GENERATOR=npm-sbom,syft``.
 GENERATOR_ENV = "SBOMBOX_GENERATOR"
@@ -70,7 +96,7 @@ UNIVERSAL_GENERATORS = ("cdxgen", "syft")
 #: Files that pin exact (including transitive) versions, per ecosystem.
 #: Without one, every generator has to guess and transitive packages go missing.
 LOCKFILES: dict[str, tuple[str, ...]] = {
-    "npm": ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml"),
+    "npm": ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock"),
     "pypi": ("uv.lock", "poetry.lock", "Pipfile.lock", "pdm.lock", "requirements.txt"),
     "cargo": ("Cargo.lock",),
     "golang": ("go.sum",),
@@ -106,6 +132,13 @@ class GenerationResult:
     python: PythonDetails | None = None
     #: For other ecosystems: what lockfiles, manifests and registries added.
     completion: CompletionDetails | None = None
+    #: One sentence per package manager whose own SBOM command was in the plan
+    #: but did not make this SBOM, with the reason.
+    passed_over: list[str] = field(default_factory=list)
+    #: Which packages may be looked up; ``None`` when nothing was.
+    sources: PackageSources | None = field(default=None, repr=False)
+    #: Whether lockfiles in test and example folders were left out.
+    left_out_tests: bool = False
 
 
 def plan_generators(ecosystems: list[str], path: str | Path | None = None) -> list[str]:
@@ -159,7 +192,12 @@ def _builtin_candidates(ecosystems: list[str], path: Path) -> list[str]:
 def missing_lockfiles(path: str | Path, ecosystems: list[str]) -> list[str]:
     """Ecosystems in ``ecosystems`` with no lockfile in ``path``."""
     root = Path(path)
-    return [eco for eco in ecosystems if eco in LOCKFILES and not _has_lockfile(root, eco)]
+    missing = [eco for eco in ecosystems if eco in LOCKFILES and not _has_lockfile(root, eco)]
+    if not missing:
+        return []
+    own = _root_ecosystems(root)
+    nested = _nested_ecosystems(root)  # found by their lockfiles
+    return [eco for eco in missing if eco in own or eco not in nested]
 
 
 def _has_lockfile(root: Path, eco: str) -> bool:
@@ -208,13 +246,32 @@ def generate_with_report(
     ecosystems: str | list[str] = "auto",
     fmt: str = "cyclonedx-1.6",
     enrich: bool = False,
+    cache: LookupCache | None = None,
+    private_packages: Sequence[str] = (),
+    document: DocumentInfo | None = None,
+    facts: bool = True,
+    as_of: datetime | None = None,
+    licenses: Mapping[str, str] | None = None,
+    include_tests: bool = False,
+    include_dev: bool = False,
 ) -> GenerationResult:
     """Like :func:`generate`, also saying which generator ran and which lockfiles are missing.
 
     The result is completed from the project's lockfiles and manifests (see
     :mod:`sbombox_core.generate.complete` and, for Python,
     :mod:`sbombox_core.generate.python`); ``enrich`` lets those steps ask
-    public registries for what the local files do not say.
+    public registries for what the local files do not say, and ``cache`` keeps
+    their answers between runs (see :mod:`sbombox_core.enrich.cache`).
+    ``private_packages`` holds name patterns, such as ``@acme/*``, of packages
+    never to ask about, and ``document`` what the user configured about the SBOM
+    itself (see :mod:`sbombox_core.generate.document`). Without ``facts``, ``enrich``
+    finds the packages but leaves out their licences, suppliers and hashes.
+
+    ``as_of`` is the day of the build, for packages asked for by a version range:
+    the newest release of that day is taken. ``licenses`` holds those the user
+    knows, by package name or pattern, for packages that do not state theirs.
+    ``include_dev`` adds development dependencies, marked as not part of the software.
+    ``include_tests`` keeps packages that only test, example and benchmark folders have.
 
     A project whose ecosystem is not recognised (``["generic"]``) is scanned by
     the universal generators; finding no packages there is an error.
@@ -227,39 +284,66 @@ def generate_with_report(
         ecosystems = [ecosystems]
 
     errors: list[str] = []
+    passed_over: dict[str, str] = {}
     tried: set[tuple[str, ...]] = set()
+    timed_out: set[str] = set()
+    files = ProjectFiles(project_path)
+    files.include_tests, files.include_dev = include_tests, include_dev
     for name in plan_generators(ecosystems, project_path):
         generator = GENERATORS[name]
         # Aliases (e.g. "npm" and "cyclonedx-npm") run the same command line once.
         key = (generator["command"], *generator.get("args", []))
-        if key in tried or not _is_available(generator["command"], project_path):
+        if key in tried or generator["command"] in timed_out:
             continue
-        if not _new_enough(generator, project_path):
+        if not _is_available(generator["command"], project_path) or not _new_enough(generator, project_path):
+            if name in _BUILTIN_NAMES:
+                passed_over[generator["command"]] = _why_unusable(generator, project_path)
             continue
         tried.add(key)
         try:
-            sbom = _run_generator(generator, project_path, fmt, ecosystem=name)
+            sbom, left_out = _without_tests(generator, files, fmt, name)
         except RuntimeError as exc:
             errors.append(str(exc))
+            if isinstance(exc.__cause__, subprocess.TimeoutExpired):
+                timed_out.add(generator["command"])  # another form of the command would hang as well
+            if name in _BUILTIN_NAMES:
+                passed_over[generator["command"]] = _why_failed(generator, str(exc))
             continue
+        passed_over.pop(generator["command"], None)  # another form of the same command worked
         if ecosystems == ["generic"]:
-            if not sbom.components:
-                raise RuntimeError(
-                    f"No packages found in {project_path}: no supported manifest or lockfile, "
-                    f"and {generator.get('label', generator['command'])} found none."
-                )
             found = _purl_types(sbom) or ecosystems
         else:
             found = ecosystems
-        completion = complete_sbom(sbom, project_path, found, registry=enrich)
-        python = complete_python_sbom(sbom, project_path, registry=enrich) if "pypi" in ecosystems else None
+        sources = PackageSources(files, private_packages) if enrich else None
+        completion = complete_sbom(
+            sbom, project_path, found, registry=enrich, facts=facts, cache=cache, files=files, sources=sources,
+            as_of=as_of, development=_with_development(project_path, fmt, include_tests) if include_dev else (),
+        )
+        if completion.native:
+            found = [*(e for e in found if e != "generic"), "c/c++"]
+        found = [*(e for e in found if e != "generic" or not completion.formats), *completion.formats]
+        if not sbom.components and ecosystems == ["generic"]:
+            raise RuntimeError(_nothing_found(project_path, generator))
+        python = (
+            complete_python_sbom(sbom, project_path, registry=enrich and facts, cache=cache, sources=sources)
+            if "pypi" in ecosystems or "pypi" in _purl_types(sbom)
+            else None
+        )
+        state_licenses(sbom, licenses or {}, completion)
+        describe_document(sbom, document, project_path, phase="pre-build")
+        missing = missing_lockfiles(project_path, ecosystems)
+        if ".NET" in completion.resolved:  # done without one
+            missing = [ecosystem for ecosystem in missing if ecosystem != "nuget"]
         return GenerationResult(
             sbom=sbom,
             generator=generator.get("label", generator["command"]),
             ecosystems=found,
-            missing_lockfiles=missing_lockfiles(project_path, ecosystems),
+            missing_lockfiles=missing,
             python=python,
             completion=completion,
+            passed_over=list(passed_over.values()),
+            sources=sources,
+            left_out_tests=left_out,
         )
 
     if errors:
@@ -268,6 +352,13 @@ def generate_with_report(
     if ecosystems == ["nuget"]:
         hint = "Install the CycloneDX .NET tool with: dotnet tool install --global CycloneDX"
     raise RuntimeError(f"No SBOM generator found for ecosystems {ecosystems}. {hint}")
+
+
+def _nothing_found(project_path: Path, generator: dict[str, Any]) -> str:
+    return (
+        f"No packages found in {project_path}: no supported manifest or lockfile, "
+        f"and {generator.get('label', generator['command'])} found none."
+    )
 
 
 #: purl types as the ecosystem names used here.
@@ -300,6 +391,31 @@ def detect_ecosystem(path: str | Path = ".") -> list[str]:
         A list of ecosystem names (e.g. ``["npm", "pypi"]``).
     """
     project_path = Path(path).resolve()
+    ecosystems = _root_ecosystems(project_path)
+    # A repository with, say, a Rust service below a Node one is both: a tool for one language sees only its own part.
+    return [*ecosystems, *(e for e in _nested_ecosystems(project_path) if e not in ecosystems)] or ["generic"]
+
+
+def _nested_ecosystems(root: Path) -> list[str]:
+    """The ecosystems of lockfiles and of Java and .NET projects in directories below ``root``, leaving out tests, examples and documentation."""
+    names = {name: eco for eco, locks in LOCKFILES.items() for name in locks if name != "requirements.txt"}
+    found: dict[str, None] = {}
+    for directory, folders, files in os.walk(root):
+        below = Path(directory)
+        if len(below.parts) - len(root.parts) >= NESTED_DEPTH:
+            folders.clear()
+        folders[:] = sorted(f for f in folders if not NOT_THE_PRODUCT.fullmatch(f))
+        if below != root:
+            found.update(dict.fromkeys(names[f] for f in sorted(files) if f in names))
+            if any(f.endswith((".csproj", ".fsproj", ".vbproj")) for f in files):  # they need no lockfile
+                found["nuget"] = None
+            if any(f in JAVA_BUILDS for f in files):
+                found["maven"] = None
+    return list(found)
+
+
+def _root_ecosystems(project_path: Path) -> list[str]:
+    """The ecosystems of the lockfiles and manifests in ``project_path`` itself."""
     ecosystems: list[str] = []
 
     # Lockfiles and manifests both count: a manifest-only project is still that
@@ -310,6 +426,7 @@ def detect_ecosystem(path: str | Path = ".") -> list[str]:
         "package.json": "npm",
         "yarn.lock": "npm",
         "pnpm-lock.yaml": "npm",
+        "bun.lock": "npm",
         "requirements.txt": "pypi",
         "Pipfile.lock": "pypi",
         "poetry.lock": "pypi",
@@ -357,13 +474,17 @@ def detect_ecosystem(path: str | Path = ".") -> list[str]:
     ):
         ecosystems.append("nuget")
 
-    return ecosystems or ["generic"]
+    return ecosystems
 
 
 def _dotnet_files(project_path: Path) -> list[Path]:
-    """Solution files at the root, else project files, sorted by name."""
-    for patterns in (DOTNET_SOLUTIONS, DOTNET_PROJECTS):
-        found = sorted(f for pattern in patterns for f in project_path.glob(pattern) if f.is_file())
+    """Solution files at the root or in ``src``, else project files at the root, sorted by name."""
+    for folder, patterns in (
+        (project_path, DOTNET_SOLUTIONS),
+        (project_path / "src", DOTNET_SOLUTIONS),
+        (project_path, DOTNET_PROJECTS),
+    ):
+        found = sorted(f for pattern in patterns for f in folder.glob(pattern) if f.is_file())
         if found:
             return found
     return []
@@ -465,6 +586,8 @@ def _run_tool(command: str, args: list[str], *, project_path: Path | None = None
 
 
 def _exec(command: str, exe: str, args: list[str], **kwargs: Any) -> Any:
+    if command == "syft":  # it would ask its maker for a newer version at every run
+        kwargs["env"] = {"SYFT_CHECK_FOR_APP_UPDATE": "false", **(kwargs.get("env") or os.environ)}
     if os.name == "nt":
         # A .cmd/.bat shim has to be named in the command line, not as the executable.
         return subprocess.run([exe, *args], **kwargs)
@@ -475,18 +598,32 @@ def _tool_version(command: str, project_path: Path | None = None) -> tuple[int, 
     """``command --version`` as a tuple of ints, or ``None`` if unknown.
 
     Resolved with the same rule as :func:`_run_tool`, and cached per resolved
-    binary, so a change of directory, repository or ``PATH`` is never answered
-    from another binary's cache entry.
+    binary and project, so a change of directory, repository or ``PATH`` is
+    never answered from another binary's cache entry. Asked in the project,
+    where the tool will run: pnpm and Corepack switch to the version that the
+    project's ``package.json`` pins, downloading it first. When that takes too
+    long, the pin itself is the answer: a slow network must not change which
+    generator runs, and so which packages the SBOM lists.
     """
     exe = _resolve_command(command, project_path)
-    return None if exe is None else _version_of(command, exe)
+    version = None if exe is None else _version_of(command, exe, project_path)
+    if version != _TIMED_OUT:
+        return version
+    pin = _pinned_package_manager(project_path) if project_path is not None else None
+    return tuple(int(part) for part in pin[1].split(".")) if pin is not None and pin[0] == command else None
+
+
+#: What :func:`_version_of` returns when the tool did not answer in time.
+_TIMED_OUT: tuple[int, ...] = ()
 
 
 @cache
-def _version_of(command: str, exe: str) -> tuple[int, ...] | None:
+def _version_of(command: str, exe: str, cwd: Path | None = None) -> tuple[int, ...] | None:
     try:
-        proc = _exec(command, exe, ["--version"], capture_output=True, timeout=30, check=True)
+        proc = _exec(command, exe, ["--version"], capture_output=True, timeout=30, check=True, cwd=cwd)
         out = proc.stdout.decode(errors="replace") if isinstance(proc.stdout, bytes) else ""
+    except subprocess.TimeoutExpired:
+        return _TIMED_OUT
     except (OSError, subprocess.SubprocessError):
         return None
     match = re.search(r"(\d+)\.(\d+)\.(\d+)", out[:1000])
@@ -504,6 +641,51 @@ def _new_enough(generator: dict[str, Any], project_path: Path | None = None) -> 
         return True
     version = _tool_version(generator["command"], project_path)
     return version is not None and version >= minimum
+
+
+def _why_unusable(generator: dict[str, Any], project_path: Path) -> str:
+    """Why a built-in command could not be tried, as a sentence for the user."""
+    command, label = generator["command"], generator["label"].split(" --")[0]
+    if not _is_available(command, project_path):
+        return f"{label} was not used: {command} is not installed."
+    needs = f"it needs {command} {_dotted(generator['min_version'])} or later"
+    version = _tool_version(command, project_path)
+    if version is None:
+        return f"{label} was not used: {needs}, and the installed version could not be read."
+    found = ".".join(map(str, version))
+    if _pinned_package_manager(project_path) == (command, found):
+        return f"{label} was not used: {needs}, and package.json pins {command} {found}."
+    return f"{label} was not used: {needs}, and {command} {found} is installed."
+
+
+def _why_failed(generator: dict[str, Any], error: str) -> str:
+    """The first line of a built-in command's error that says something, as a sentence for the user."""
+    label = generator["label"]
+    shown = label.split(" --")[0]
+    if error.startswith(f"Generator {label} produced "):  # no output, or no components
+        return f"{shown} was not used because it {error.removeprefix(f'Generator {label} ')}"
+    lines = error.removeprefix(f"Generator {label} failed: ").splitlines()
+    # npm starts every line with "npm error", and the first line has only a code.
+    lines = [re.sub(r"^npm (error|ERR!)( code \S+$)?", "", line).strip() for line in lines]
+    reason = "".join(c for c in next(filter(None, lines), "") if c.isprintable())[:200].rstrip(". ")
+    return f"{shown} was not used because it failed: {reason}." if reason else f"{shown} was not used: it failed."
+
+
+def _dotted(version: tuple[int, ...]) -> str:
+    """``(11, 1, 0)`` as ``11.1``."""
+    parts = version[:-1] if len(version) > 2 and version[-1] == 0 else version
+    return ".".join(map(str, parts))
+
+
+def _pinned_package_manager(project_path: Path) -> tuple[str, str] | None:
+    """Name and version from ``packageManager`` in ``package.json``, e.g. ``pnpm@10.33.4+sha512...``."""
+    try:
+        data = json.loads(_read_text(project_path / "package.json", MAX_MANIFEST_BYTES) or "null")
+    except (ValueError, RecursionError):
+        return None
+    pin = data.get("packageManager") if isinstance(data, dict) else None
+    match = re.match(r"([a-z]+)@(\d+\.\d+\.\d+)", pin) if isinstance(pin, str) else None
+    return (match.group(1), match.group(2)) if match else None
 
 
 def _explain_failure(command: str, stderr: str) -> str:
@@ -543,43 +725,6 @@ def _promote_distribution_hashes(sbom: Sbom) -> Sbom:
         chosen = sdists[0] if sdists else (dists[0] if len(dists) == 1 else None)
         if chosen:
             component.hashes = list(chosen.hashes)
-    return sbom
-
-
-def _backfill_pnpm_hashes(sbom: Sbom, project_path: Path) -> Sbom:
-    """Add SHA-512 hashes from ``pnpm-lock.yaml`` to components that lack one.
-
-    ``pnpm sbom`` leaves hashes out even though the lockfile pins each
-    tarball's integrity. That integrity is the same digest ``npm sbom``
-    reports, so copying it over loses nothing and fixes the integrity score.
-    """
-    lockfile = project_path / "pnpm-lock.yaml"
-    if not lockfile.is_file():
-        return sbom
-    from urllib.parse import unquote
-
-    from sbombox_core.model.common import Hash
-
-    integrity: dict[str, str] = {}
-    current: str | None = None
-    for line in lockfile.read_text(errors="replace").splitlines():
-        key = re.match(r"^  '?(@?[^\s'@]+(?:/[^\s'@]+)?@[^\s'(:]+)'?:\s*$", line)
-        if key:
-            current = key.group(1)
-            continue
-        found = re.search(r"integrity:\s*sha512-([A-Za-z0-9+/=]+)", line)
-        if found and current:
-            with contextlib.suppress(ValueError):
-                integrity[current] = base64.b64decode(found.group(1)).hex()
-            current = None
-
-    for component in sbom.components:
-        if component.hashes or not component.purl or not component.purl.startswith("pkg:npm/"):
-            continue
-        coordinate = unquote(component.purl[len("pkg:npm/"):].split("?", 1)[0].split("#", 1)[0])
-        digest = integrity.get(coordinate)
-        if digest:
-            component.hashes = [Hash(alg="SHA-512", content=digest)]
     return sbom
 
 
@@ -658,11 +803,112 @@ def _declared_dependencies(pyproject: Path) -> list[str]:
     return [d for d in deps if isinstance(d, str)]
 
 
+#: Folders whose packages test or show the software and are not in it, as syft's patterns.
+_TEST_FOLDERS = tuple(
+    f"./{below}{name}/**"
+    for below in ("", "**/")
+    for name in (
+        "[Tt]est", "[Tt]ests", "*[-_.][Tt]est", "*[-_.][Tt]ests", "[Tt]estdata", "test-data", "test_data", "__tests__",
+        "[Ff]ixtures", "__fixtures__", "e2e", "[Ee]xample", "[Ee]xamples", "*[-_][Ee]xamples", "[Ss]ample", "[Ss]amples",
+        "[Dd]emo", "[Dd]emos", "[Bb]enchmark", "[Bb]enchmarks", "[Pp]layground", "[Pp]laygrounds", "fuzz",
+    )
+)  # fmt: skip
+
+
+def _with_development(project_path: Path, fmt: str, include_tests: bool) -> list[Component]:
+    """Every package of the lockfiles, development dependencies included, as syft lists them."""
+    generator = GENERATORS["syft"]
+    if not _is_available("syft", project_path):
+        raise RuntimeError("Listing development dependencies needs syft. Install it with: curl -fsSL https://sbombox.com/install.sh | sh")
+    found = _run_generator(generator, project_path, fmt, include_tests=include_tests, include_dev=True).components
+    return [*found, *_composer_development(project_path, include_tests)]
+
+
+def _composer_development(root: Path, include_tests: bool) -> list[Component]:
+    """The ``packages-dev`` of each ``composer.lock``, which syft has no setting for."""
+    from sbombox_core.generate.complete import _license_choices
+
+    found = []
+    for directory, folders, files in os.walk(root):
+        depth = len(Path(directory).relative_to(root).parts)
+        folders[:] = sorted(
+            f for f in folders if not NOT_THE_PRODUCT.fullmatch(f) or include_tests and TEST_FOLDERS.fullmatch(f)
+        ) if depth < NESTED_DEPTH else []  # fmt: skip
+        if "composer.lock" not in files:
+            continue
+        for entry in _dict(_json(Path(directory, "composer.lock"))).get("packages-dev") or []:
+            name, version = _str(_dict(entry).get("name")), _str(_dict(entry).get("version"))
+            if name and version and "/" in name:
+                vendor, _, short = name.partition("/")
+                purl = PackageURL("composer", vendor, short, version).to_string()
+                licenses = [v for v in entry.get("license") or [] if isinstance(v, str)]
+                found.append(Component(type=ComponentType.LIBRARY, group=vendor, name=short, version=version, purl=purl, licenses=_license_choices(licenses)))
+    return found
+
+
+def _others_list(root: Path) -> bool:
+    """Whether the product has packages in files that syft does not read."""
+    from sbombox_core.generate.formats import read_formats
+
+    return is_native(root) or any(listing.label != "CI" for listing in read_formats(root))
+
+
+def _tests_have_locks(root: Path) -> bool:
+    folder = re.compile(r"(?i)(?:.*[-_.])?(?:tests?|examples?)|test[-_]?data|__tests__|(?:__)?fixtures(?:__)?|e2e|samples?|demos?|benchmarks?|playgrounds?|fuzz")
+    names = {name for locks in LOCKFILES.values() for name in locks}
+    for directory, folders, files in os.walk(root):
+        parts = Path(directory).relative_to(root).parts
+        folders[:] = [f for f in folders if f not in _SKIP_DIRS and not f.startswith(".")] if len(parts) < NESTED_DEPTH else []
+        if any(f in names for f in files) and any(folder.fullmatch(p) for p in parts):
+            return True
+    return False
+
+
+def _without_tests(generator: dict[str, Any], files: ProjectFiles, fmt: str, name: str) -> tuple[Sbom, bool]:
+    """The generator's SBOM without what is only in test and example folders, and whether it is.
+
+    A repository of nothing but examples is about those.
+    """
+    root = files.root
+    if generator["command"] != "syft":
+        return _run_generator(generator, root, fmt, ecosystem=name), False
+    if files.include_tests:
+        return _syft(generator, files, fmt, name, include_tests=True), False
+    sbom = _syft(generator, files, fmt, name, include_tests=False)
+    if any(c.purl and not c.purl.startswith("pkg:github/") for c in sbom.components) or _others_list(root):
+        return sbom, _tests_have_locks(root)
+    if not _tests_have_locks(root):
+        return sbom, False
+    return _syft(generator, files, fmt, name, include_tests=True), False
+
+
+def _syft(generator: dict[str, Any], files: ProjectFiles, fmt: str, name: str, *, include_tests: bool) -> Sbom:
+    """What syft lists, the same in every run.
+
+    Of a Yarn or Bun project, syft leaves out other development packages each
+    time. So it is asked for all of them, and those that no lockfile
+    needs in production are taken out here.
+    """
+    locks = [
+        lock for lock in files.locks
+        if lock.type == "npm" and (include_tests or not any(map(TEST_FOLDERS.fullmatch, lock.path.relative_to(files.root).parts[:-1])))
+    ]  # fmt: skip
+    unmarked = any(lock.path.name in UNMARKED for lock in locks)
+    everything = unmarked and all(lock.shipped is not None for lock in locks)
+    sbom = _run_generator(generator, files.root, fmt, ecosystem=name, include_tests=include_tests, include_dev=everything)
+    if everything:
+        drop_development(sbom, files, lockfiles_of_packages(sbom), tuple({lock.path.name for lock in locks}))
+    return sbom
+
+
 def _run_generator(
     generator: dict[str, Any],
     project_path: Path,
     fmt: str,
     ecosystem: str | None = None,
+    *,
+    include_tests: bool = True,
+    include_dev: bool = False,
 ) -> Sbom:
     """Run a generator command and parse the output.
 
@@ -686,6 +932,8 @@ def _run_generator(
             args_template = [a if a != CARGO_OUTPUT_NAME else cargo_name for a in generator.get("args", [])]
         else:
             args_template = generator.get("args", [])
+            if command == "syft" and not include_tests:
+                args_template = [*args_template, *(part for p in _TEST_FOLDERS for part in ("--exclude", p))]
         cwd = project_path
         if command == "uv" and (uv := find_uv_project(project_path)) is not None and uv.package:
             # A uv workspace member: export it (and the members it uses) from the workspace root.
@@ -711,6 +959,7 @@ def _run_generator(
         label = generator.get("label", command)
         try:
             proc = _run_tool(command, args, project_path=project_path, cwd=cwd,
+                             **({"env": {**os.environ, "SYFT_JAVASCRIPT_INCLUDE_DEV_DEPENDENCIES": "true"}} if include_dev else {}),
                              capture_output=True, check=True, timeout=300)
             if generator.get("stdout"):
                 # Built-in commands such as `npm sbom` only print the document.
@@ -726,9 +975,7 @@ def _run_generator(
                 # A lockfile with packages should never yield an empty SBOM;
                 # let the next generator try instead of uploading nothing.
                 raise RuntimeError(f"Generator {label} produced an SBOM with no components.")
-            if command == "pnpm":
-                sbom = _backfill_pnpm_hashes(sbom, project_path)
-            elif command == "uv":
+            if command == "uv":
                 sbom = _promote_distribution_hashes(sbom)
             return sbom
         except subprocess.CalledProcessError as exc:

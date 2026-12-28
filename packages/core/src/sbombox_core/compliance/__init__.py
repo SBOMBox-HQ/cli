@@ -500,6 +500,8 @@ def _check_generation_context(sbom: Sbom, req: dict[str, Any]) -> RequirementRes
             "Record when the SBOM was produced in metadata.lifecycles, for example phase "
             "pre-build, build or post-build (CycloneDX 1.5+).",
         )
+    if sbom.metadata.lifecycles:  # SPDX 3.0 sbomType
+        return _doc_result(req, True, f"Generation context: {', '.join(sbom.metadata.lifecycles)}.", "", "")
     props = sbom.metadata.properties
     comment = " ".join(props.get(k, "") for k in ("spdx:creatorComment", "spdx:documentComment")).lower()
     found = [w for w in _GENERATION_CONTEXT_WORDS if w in comment]

@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 from sbombox_core.model.sbom import Sbom
 from sbombox_core.util.licenses import normalize_license_expression
 from sbombox_core.util.purl import validate_purl
+from sbombox_core.util.supplier import SOURCE_AUTHOR, SOURCE_PUBLISHER, fill_supplier
 
 if TYPE_CHECKING:
     from sbombox_core.model.component import Component
@@ -56,12 +57,8 @@ def normalize_component(component: Component) -> Component:
             elif lc.license and lc.license.id:
                 lc.license.id = normalize_license_expression(lc.license.id)
 
-    if component.supplier is None or not component.supplier.name:
-        fallback = component.author or component.publisher
-        if fallback:
-            from sbombox_core.model.common import Supplier
-
-            component.supplier = Supplier(name=fallback)
+    fill_supplier(component, component.author, SOURCE_AUTHOR)
+    fill_supplier(component, component.publisher, SOURCE_PUBLISHER)
 
     return component
 

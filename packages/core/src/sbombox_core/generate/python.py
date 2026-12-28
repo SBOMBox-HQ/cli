@@ -11,8 +11,10 @@ or suppliers from a lockfile alone. This module fills, in order of trust:
    workspace members) from their ``pyproject.toml``.
 3. The same for third-party packages from an installed environment
    (``.venv`` in the project or workspace root), when its version matches.
-4. Optionally, what is still missing from PyPI's JSON API (one request per
-   package, escaped and with a timeout; stops at the first network failure).
+4. Optionally, for packages that are from PyPI as far as
+   :mod:`sbombox_core.generate.sources` can tell, what is still missing from PyPI's JSON API (one request per
+   package, escaped and with a timeout; stops at the first network failure)
+   or from the local cache of its answers.
 
 Nothing already in a component is overwritten. Files from the scanned
 repository are only parsed, never executed, and symlinks are not followed.
@@ -35,8 +37,12 @@ from typing import TYPE_CHECKING, Any
 from sbombox_core.enrich.pypi_metadata import apply_metadata, metadata_from_pypi_json, sdist_sha256
 from sbombox_core.model.common import Hash
 from sbombox_core.util.purl import parse_purl
+from sbombox_core.util.supplier import SOURCE_PACKAGE_METADATA
 
 if TYPE_CHECKING:
+    from sbombox_core.enrich.cache import LookupCache
+    from sbombox_core.enrich.client import RegistryClient
+    from sbombox_core.generate.sources import PackageSources
     from sbombox_core.model.component import Component
     from sbombox_core.model.sbom import Sbom
 
@@ -57,12 +63,10 @@ MAX_LOCKFILE_BYTES = 64 * 1024 * 1024
 MAX_METADATA_BYTES = 1024 * 1024
 #: Parent directories searched for a uv workspace's ``uv.lock``.
 MAX_WORKSPACE_DEPTH = 8
-#: PyPI's JSON API, and the index uv records for packages that came from PyPI.
+#: PyPI's JSON API.
 PYPI_JSON = "https://pypi.org/pypi/{name}/{version}/json"
-PYPI_INDEXES = ("https://pypi.org/simple", "https://pypi.org/simple/")
-#: Concurrent PyPI requests and the timeout of each, in seconds.
-PYPI_WORKERS = 8
-PYPI_TIMEOUT = 10.0
+#: The ``info`` fields of a PyPI answer that are used, and so kept in the cache.
+_PYPI_FIELDS = ("license_expression", "license", "author", "author_email", "maintainer", "maintainer_email", "summary")
 
 
 @dataclass
@@ -79,6 +83,8 @@ class LockedRelease:
     local_path: Path | None = None
     #: The index the package came from, when the lockfile says.
     registry: str | None = None
+    #: It came from a Git repository, a URL or a file, not from an index.
+    elsewhere: bool = False
 
 
 @dataclass
@@ -106,7 +112,18 @@ class PythonDetails:
     from_lockfile: int = 0
     from_environment: int = 0
     from_registry: int = 0
+    #: Lookups answered by the local cache instead of PyPI.
+    from_cache: int = 0
     registry_error: str | None = None
+    #: Packages that could have been looked up but are not from PyPI, by where they come from.
+    withheld: dict[str, int] = field(default_factory=dict)
+    #: ``"name version"`` of releases whose PyPI answer has none of the locked files, and so was not used.
+    mismatched: list[str] = field(default_factory=list)
+    #: Hosts whose rate limit made us skip lookups, and those that answered after a wait.
+    throttled: list[str] = field(default_factory=list)
+    #: Hosts that did not answer every lookup.
+    unreachable: list[str] = field(default_factory=list)
+    slowed: list[str] = field(default_factory=list)
 
 
 def canonical_name(name: str) -> str:
@@ -160,6 +177,7 @@ def read_uv_lock(path: Path) -> dict[str, list[LockedRelease]]:
         source: dict[str, Any] = entry["source"] if isinstance(entry.get("source"), dict) else {}
         if isinstance(source.get("registry"), str):
             release.registry = source["registry"]
+        release.elsewhere = any(key in source for key in ("git", "url", "path"))
         for key in ("editable", "directory", "virtual"):
             if isinstance(source.get(key), str):
                 release.local_path = (root / source[key]).resolve()
@@ -205,6 +223,8 @@ def complete_python_sbom(
     registry: bool = False,
     requirements: Path | None = None,
     client: Any = None,
+    cache: LookupCache | None = None,
+    sources: PackageSources | None = None,
 ) -> PythonDetails:
     """Fill Python components' versions, hashes, licences and suppliers (see the module docstring).
 
@@ -215,6 +235,8 @@ def complete_python_sbom(
         requirements: A pinned requirements file to read; default
             ``requirements.txt`` in the project, if there is one.
         client: An ``httpx.Client`` for PyPI (one is made if ``None``).
+        cache: Where PyPI's answers are kept between runs, if anywhere.
+        sources: Which packages may be looked up; read from the project if ``None``.
     """
     project = Path(project_path).resolve()
     uv = find_uv_project(project)
@@ -236,18 +258,22 @@ def complete_python_sbom(
         if release is not None and release.local_path is not None:
             meta = _pyproject_metadata(release.local_path / "pyproject.toml")
             if meta:
-                apply_metadata(component, meta)
+                apply_metadata(component, meta, SOURCE_PACKAGE_METADATA)
         if component is not root:
             targets.append((component, release))
 
     installed = _installed_metadata([project, *([uv.root] if uv else [])])
     for component, _release in targets:
         found = installed.get((canonical_name(component.name), component.version or ""))
-        if found and apply_metadata(component, found):
+        if found and apply_metadata(component, found, SOURCE_PACKAGE_METADATA):
             details.from_environment += 1
 
     if registry:
-        _from_pypi(targets, details, client)
+        if sources is None:
+            from sbombox_core.generate.sources import PackageSources, ProjectFiles
+
+            sources = PackageSources(ProjectFiles(project))
+        _from_pypi(targets, details, client, cache, sources)
 
     for component, _release in targets:
         details.packages += 1
@@ -296,69 +322,114 @@ def _apply_lock(component: Component, release: LockedRelease) -> bool:
     return changed
 
 
-def _from_pypi(targets: list[tuple[Component, LockedRelease | None]], details: PythonDetails, client: Any) -> None:
+def _from_pypi(
+    targets: list[tuple[Component, LockedRelease | None]],
+    details: PythonDetails,
+    client: Any,
+    cache: LookupCache | None,
+    sources: PackageSources,
+) -> None:
     """Ask PyPI for what is still missing, one request per package, in parallel."""
-    todo = [
-        (component, release)
-        for component, release in targets
-        if component.version
-        and component.purl
-        and (release is None or release.local_path is None)
-        and (release is None or release.registry is None or release.registry in PYPI_INDEXES)
-        and not (component.licenses and component.supplier and component.supplier.name and component.hashes)
-    ]
+    from sbombox_core.generate.sources import purl_origins, release_origins
+
+    todo = []
+    for component, release in targets:
+        if not (component.version and component.purl) or (release is not None and release.local_path is not None):
+            continue
+        if component.licenses and component.supplier and component.supplier.name and component.hashes:
+            continue
+        # The lockfile can be a workspace's, above the project, so what it says is passed on.
+        known = [*purl_origins(component), *(release_origins(release) if release is not None else [])]
+        source = sources.withheld("pypi", None, component.name, component.version, purl=component.purl, origins=known)
+        if source is None:
+            todo.append((component, release))
+        else:
+            details.withheld[source] = details.withheld.get(source, 0) + 1
     if not todo:
         return
-    import httpx
+    from sbombox_core.enrich.client import RegistryClient, RegistryUnreachableError, host_limit
 
-    owned = client is None
-    http = client if client is not None else httpx.Client(timeout=PYPI_TIMEOUT, follow_redirects=False)
-    stop = threading.Event()
     lock = threading.Lock()
 
     def fetch(item: tuple[Component, LockedRelease | None]) -> None:
         component, release = item
-        if stop.is_set():
+        if http.stopped:
             return
-        from sbombox_core.enrich import _seg
-
-        url = PYPI_JSON.format(name=_seg(component.name), version=_seg(component.version))
         try:
-            resp = http.get(url)
-        except httpx.TransportError as exc:
+            answer, cached = _pypi_release(component.name, component.version or "", http, cache)
+        except RegistryUnreachableError as exc:
             with lock:
                 details.registry_error = details.registry_error or f"PyPI unreachable: {exc}"
-            stop.set()
             return
-        if resp.status_code != 200:
-            _log.info("PyPI returned %s for %s", resp.status_code, url)
+        if answer is None:
             return
-        try:
-            data = resp.json()
-        except ValueError:
-            return
-        info = data.get("info") if isinstance(data, dict) else None
-        if not isinstance(info, dict):
-            return
+        info = answer["info"]
         with lock:
+            details.from_cache += cached
+            published = {f["digests"]["sha256"].lower() for f in answer["files"]}
+            if release is not None and release.hashes and published and published.isdisjoint(release.hashes):
+                details.mismatched.append(f"{component.name} {component.version}")
+                return
             changed = apply_metadata(component, metadata_from_pypi_json(info))
             if not component.description and isinstance(info.get("summary"), str):
                 component.description = info["summary"][:500]
             if not component.hashes:
                 allowed = release.hashes if release is not None and release.hashes else None
-                files = data.get("urls") if isinstance(data.get("urls"), list) else []
-                digest = sdist_sha256(files, allowed)
+                digest = sdist_sha256(answer["files"], allowed)
                 if digest is not None:
                     component.hashes = [digest]
                     changed = True
             details.from_registry += changed
 
-    try:
-        with ThreadPoolExecutor(max_workers=PYPI_WORKERS) as pool:
-            list(pool.map(fetch, todo))
-    finally:
-        if owned:
-            http.close()
+    with (
+        RegistryClient(client) as http,
+        ThreadPoolExecutor(max_workers=host_limit("pypi.org")) as pool,
+    ):
+        list(pool.map(fetch, todo))
+    details.throttled, details.slowed = http.skipped_hosts, http.slowed_hosts
+    if http.answered_hosts:  # else ``registry_error`` says it
+        details.unreachable = http.unreachable_hosts
+
+
+def _pypi_release(
+    name: str, version: str, http: RegistryClient, cache: LookupCache | None
+) -> tuple[dict[str, Any] | None, bool]:
+    """``{"info": ..., "files": ...}`` for one release, and whether the cache had it."""
+    from sbombox_core.enrich import _seg
+
+    key = f"pypi//{canonical_name(name)}@{version}"
+    stored = _pypi_answer(cache.get(key)) if cache is not None else None
+    if stored is not None:
+        return stored, True
+    data = http.fetch(PYPI_JSON.format(name=_seg(name), version=_seg(version))).value
+    if not isinstance(data, dict):
+        return None, False
+    answer = _pypi_answer({"info": data.get("info"), "files": data.get("urls")})
+    if answer is not None and cache is not None:
+        cache.put(key, answer)
+    return answer, False
+
+
+def _pypi_answer(data: Any) -> dict[str, Any] | None:
+    """The parts of a PyPI answer that are used, with anything of another type left out."""
+    info = data.get("info") if isinstance(data, dict) else None
+    if not isinstance(info, dict):
+        return None
+    kept: dict[str, Any] = {k: info[k] for k in _PYPI_FIELDS if isinstance(info.get(k), str)}
+    text = kept.get("license", "").strip()
+    if "\n" in text or len(text) > 200:  # a whole licence text, which metadata_license ignores
+        del kept["license"]
+    classifiers = info.get("classifiers")
+    kept["classifiers"] = [c for c in classifiers if isinstance(c, str)] if isinstance(classifiers, list) else []
+    links = info.get("project_urls")
+    if isinstance(links, dict):
+        kept["project_urls"] = {k: v for k, v in links.items() if isinstance(k, str) and isinstance(v, str)}
+    files = []
+    for f in data["files"] if isinstance(data.get("files"), list) else []:
+        digests = f.get("digests") if isinstance(f, dict) else None
+        if isinstance(digests, dict) and isinstance(digests.get("sha256"), str):
+            files.append({"packagetype": f.get("packagetype"), "digests": {"sha256": digests["sha256"]}})
+    return {"info": kept, "files": files}
 
 
 # ------------------------------------------------------------------ local metadata
@@ -450,14 +521,16 @@ def _read_toml(path: Path) -> dict[str, Any]:
 
 def _read_text(path: Path, limit: int) -> str | None:
     """A regular file's text (never through a symlink), or ``None`` if absent or too large."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):  # a folder of that name cannot even be opened as a file
+            os.close(fd)
+            return None
     except OSError:
         return None
     with os.fdopen(fd, "rb") as handle:
-        info = os.fstat(handle.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+        if os.fstat(handle.fileno()).st_size > limit:
             return None
         return handle.read(limit + 1).decode("utf-8", errors="replace")
 
