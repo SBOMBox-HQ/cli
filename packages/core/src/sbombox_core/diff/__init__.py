@@ -92,7 +92,7 @@ def diff_sboms(sbom_a: Sbom, sbom_b: Sbom) -> DiffResult:
 def _build_index(sbom: Sbom) -> dict[str, Component]:
     """Build a {identity_key: component} index from an SBOM."""
     index: dict[str, Component] = {}
-    for component in sbom.components:
+    for component in sbom.walk_components():
         key = component.identity_key()
         index[key] = component
     return index

@@ -24,7 +24,18 @@ from sbombox_core.util.cpes import cpe_product, known_product, known_repositorie
 from sbombox_core.util.links import repository_url
 from sbombox_core.util.purl import parse_purl
 from sbombox_core.vulns import severity, versions
-from sbombox_core.vulns.packages import bounded_ranges, distro_package, fixed_version, osv_query
+from sbombox_core.vulns.packages import (
+    NAMED_TYPES,
+    action_of,
+    advisory_names,
+    bounded_ranges,
+    covers_release,
+    distro_package,
+    fixed_version,
+    last_known_affected,
+    osv_queries,
+    runtime_of,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -38,7 +49,8 @@ __all__ = ["Finding", "LEVELS", "ScanResult", "SupportNotice", "scan"]
 _OSV = "https://api.osv.dev/v1"
 _KEV = "https://raw.githubusercontent.com/cisagov/kev-data/develop/known_exploited_vulnerabilities.json"
 _SUPPORT = "https://endoflife.date/api/v1/products/full"
-_BATCH = 500
+#: OSV answers a few hundred questions about Linux packages in one request only after several seconds.
+_BATCH = 100
 _MAX_PAGES = 20
 _READERS = 24
 _DAY = 24 * 3600
@@ -48,11 +60,6 @@ _RELEASE = re.compile(r"[a-zA-Z]*[-_]?\d+(?:\.\d+)+[\w.+-]*(?:#\d+)?")
 _NUMBERED = {"CPE_RANGE", "CPE_STRING", "AFFECTED_FIELD"}
 #: From worst to least; ``UNKNOWN`` is one nobody has rated.
 LEVELS = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "NONE", "UNKNOWN")
-#: purl types OSV has advisories for under the package's own name.
-_BY_NAME = {
-    "npm", "pypi", "maven", "golang", "cargo", "nuget", "gem", "composer", "hex", "pub", "hackage", "cran", "bitnami",
-    "opam",
-}  # fmt: skip
 #: Bower packages that are the npm package of the same name.
 _BOWER = {
     "jquery", "jquery-ui", "bootstrap", "angular", "handlebars", "lodash", "underscore", "backbone", "moment", "marked", "d3",
@@ -62,15 +69,10 @@ _BOWER = {
 _BY_REPOSITORY = {"github", "bitbucket", "generic", "vcpkg", "conan", "conda"}
 #: Conda packages built from a Python one of another name.
 _CONDA_PYTHON = {"pytorch": "torch", "msgpack-python": "msgpack", "matplotlib-base": "matplotlib", "pytorch-lightning": "pytorch-lightning"}
-#: Language runtimes and servers, which Bitnami publishes advisories for by version number.
-_APPLICATIONS = {
-    "apache": "apache", "consul": "consul", "elasticsearch": "elasticsearch", "etcd": "etcd", "go": "golang",
-    "golang": "golang", "grafana": "grafana", "haproxy": "haproxy", "httpd": "apache", "kafka": "kafka",
-    "mariadb": "mariadb", "memcached": "memcached", "mongodb": "mongodb", "nginx": "nginx",
-    "node": "node", "nodejs": "node", "php": "php", "postgresql": "postgresql", "python": "python",
-    "rabbitmq": "rabbitmq", "redis": "redis", "vault": "vault", "wordpress": "wordpress",
-}  # fmt: skip
-_RPM = {"rocky": "Rocky Linux", "rockylinux": "Rocky Linux", "almalinux": "AlmaLinux"}
+#: Maven packages that are most of Tomcat. Its advisories reach their own names weeks later, or not at all.
+_TOMCAT = {"org.apache.tomcat.embed/tomcat-embed-core", "org.apache.tomcat/tomcat-catalina", "org.apache.tomcat/tomcat"}
+#: What Tomcat's advisories call the parts that ``tomcat-embed-core`` does not have.
+_NOT_EMBEDDED = re.compile(r"\bexamples?\b|EncryptInterceptor|\bJasper\b|\bJSTL\b", re.I)
 #: A distribution's record of a CVE, and its advisories about several.
 _DISTRO_CVE = re.compile(r"(?:DEBIAN|ALPINE|UBUNTU|ECHO|MINIMOS)-(CVE-\d+-\d+)")
 _SYSTEMS = {"alpine": "alpine-linux", "rhel": "rhel", "redhat": "rhel", "rocky": "rocky-linux", "amzn": "amazon-linux",
@@ -91,6 +93,8 @@ class Finding:
     #: The lowest version without it, when there is one.
     fixed: str = ""
     aliases: list[str] = field(default_factory=list)
+    #: The CVEs a distribution's advisory about several fixes.
+    covers: list[str] = field(default_factory=list)
     #: On CISA's list of vulnerabilities known to be exploited.
     exploited: bool = False
     #: The software works without the package, or whoever runs it brings it.
@@ -161,24 +165,32 @@ def scan(
                 asked.append((component, queries))
             else:
                 unchecked[_why_not(component)] += 1
-        result.checked, result.unchecked = len(asked), dict(unchecked.most_common())
         answers = iter(_vulnerabilities([q for _, queries in asked for q in queries], http, pool))
         known: list[tuple[Component, dict[str, bool]]] = []
         for component, queries in asked:
             ids: dict[str, bool] = {}
-            for query in queries:
-                for advisory in next(answers):
+            found = [next(answers) for _ in queries]
+            if all(advisories is None for advisories in found):
+                unchecked["not a package URL OSV can read"] += 1
+                continue
+            for query, advisories in zip(queries, found, strict=True):
+                for advisory in advisories or ():
                     ids[advisory] = ids.get(advisory, False) or "version" in query or "commit" in query
             known.append((component, ids))
+        result.checked, result.unchecked = len(known), dict(unchecked.most_common())
         records = _records({i for _, ids in known for i in ids}, http, cache, pool)
         for component, ids in known:
             about = [records.get(i) or _slim({"id": i}) for i in ids]
-            if (action := _action(component)) is not None:
+            if (action := action_of(component)) is not None:
                 about = [r for r in about if any(versions.in_ranges(action[1], a["ranges"]) for a in r["affected"])]
             elif product := _library(component):
                 about = [
                     r for r, sure in zip(about, ids.values(), strict=True) if _affects(r, component, product, sure)
                 ]
+            else:
+                about = [r for r in about if not _is_past(r, component) and _is_for_release(r, component)]
+                if (component.purl or "").startswith("pkg:maven/") and component.name.startswith("tomcat-"):
+                    about = [r for r in about if not (r["id"].startswith("BIT-") and _NOT_EMBEDDED.search(r["summary"]))]
             abandoned = [r for r in about if r["unmaintained"]]
             if abandoned and support:
                 result.support.append(_abandoned(component, abandoned[0]))
@@ -190,7 +202,7 @@ def scan(
         if support:
             _check_support(result, sbom, components, http, cache, today, support_days)
         if http.skipped_hosts:
-            result.problems.append(f"{', '.join(http.skipped_hosts)} limited our requests, so some answers are missing")
+            result.problems.append(f"{', '.join(http.skipped_hosts)} limited or blocked our requests, so some answers are missing")
         if http.unreachable_hosts:
             result.problems.append(
                 f"{', '.join(http.unreachable_hosts)} did not answer every request, so something may be missing"
@@ -202,10 +214,7 @@ def scan(
 
 def _unique(sbom: Sbom) -> list[Component]:
     found: dict[str, Component] = {}
-    waiting = list(sbom.components)
-    while waiting:
-        component = waiting.pop(0)
-        waiting += component.components or []
+    for component in sbom.walk_components():
         if component.purl:
             found.setdefault(component.purl, component)
     return list(found.values())
@@ -221,28 +230,23 @@ def _queries(component: Component) -> list[dict[str, Any]]:
     if parsed is None or _unversioned(version):
         return []
     qualifiers = parsed.qualifiers if isinstance(parsed.qualifiers, dict) else {}
-    if parsed.type in _BY_NAME:
+    if parsed.type in NAMED_TYPES:
         plain = (component.purl or "").split("?")[0].split("#")[0]
-        return [{"package": {"purl": plain if parsed.version else f"{plain}@{version}"}}]
+        queries = [{"package": {"purl": plain if parsed.version else f"{plain}@{version}"}}]
+        if parsed.type == "maven" and f"{parsed.namespace}/{parsed.name}" in _TOMCAT:
+            queries.append(_named("Bitnami", "tomcat", version))
+        return queries
     if parsed.type == "julia":
         return [_named("Julia", parsed.name, version)]
     if parsed.type == "bower" and parsed.name.lower() in _BOWER:
         return [_named("npm", parsed.name.lower(), version)]
     if parsed.type == "conda" and re.match(r"(?:.*_)?py(?:h|\d)", str(qualifiers.get("build") or "")):
         return [_named("PyPI", _CONDA_PYTHON.get(parsed.name, parsed.name), version)]
-    if parsed.type in ("deb", "apk"):
-        query = osv_query(component.purl or "")
-        return [query] if "ecosystem" in query["package"] else []
-    if parsed.type == "rpm":
-        name, _, release = str(qualifiers.get("distro") or "").partition("-")
-        system = _RPM.get(name)
-        if system is None or not release:
-            return []
-        epoch = qualifiers.get("epoch") or 0
-        return [_named(f"{system}:{release.split('.')[0]}", parsed.name, f"{epoch}:{version}")]
+    if parsed.type in ("deb", "apk", "rpm"):
+        return [query for query in osv_queries(component.purl or "") if "ecosystem" in query["package"]]
     if parsed.type == "swift":
         return [_named("SwiftURL", f"{parsed.namespace}/{parsed.name}", version)]
-    if (action := _action(component)) is not None:
+    if (action := action_of(component)) is not None:
         # OSV does not compare the versions of actions, so all its advisories are asked for.
         return [_named("GitHub Actions", action[0], "")] if action[1] else []
     if parsed.type not in _BY_REPOSITORY:
@@ -250,16 +254,16 @@ def _queries(component: Component) -> list[dict[str, Any]]:
     if _COMMIT.fullmatch(version):
         return [{"commit": version}]
     version = re.sub(r"#\d+$", "", component.version or version)  # vcpkg's own revision
-    application = _APPLICATIONS.get(parsed.name.lower()) if parsed.type == "generic" else None
-    if application and (number := re.fullmatch(r"(\d+)(\.\d+)?(\.\d+)?", version.removeprefix("v"))):
-        return [_named("Bitnami", application, f"{number[1]}{number[2] or '.0'}{number[3] or '.0'}")]
+    runtime = runtime_of(parsed, version)
+    if runtime is not None and runtime[1]:
+        return [_named("Bitnami", *runtime)]
     link = next((r.url for r in component.external_references if r.type == "vcs"), None)
     if link is None and parsed.type == "github":
         link = f"https://github.com/{parsed.namespace}/{parsed.name}"
     addresses = dict(known_repositories(component.name))
     if address := repository_url(link):
         addresses.setdefault(address.lower(), "")
-    # OSV has these addresses in lower case only.
+    # OSV has these addresses in lower case, but for a few of which it has some advisories under each spelling.
     queries = [_named("GIT", address, f"{prefix}{version}") for address, prefix in addresses.items()]
     if _library(component):  # see :func:`_affects`
         queries += [_named("GIT", address, "") for address in addresses]
@@ -285,9 +289,50 @@ def _affects(record: dict[str, Any], component: Component, product: str, sure: b
     """
     version = re.sub(r"#\d+$", "", component.version or "") or parse_purl(component.purl or "").version  # type: ignore[union-attr]
     version = re.sub(r"^\D+", "", version or "")
-    releases = [r for r in record["releases"] if r["product"] in ("", product)]
+    # By name alone: NVD files newer advisories of some under another vendor, as with ``arm:mbed_tls``.
+    name = product.rpartition(":")[2]
+    releases = [r for r in record["releases"] if r["product"].rpartition(":")[2] in ("", name)]
     rated = [r for r in releases if r["product"]] or releases
     return versions.in_ranges(version, rated) if rated else sure and not record["releases"]
+
+
+def _is_past(record: dict[str, Any], component: Component) -> bool:
+    """Whether the component is newer than every version ``record`` was last known to affect.
+
+    GitHub can say so beside the ranges only, where OSV does not look.
+    """
+    parsed = parse_purl(component.purl or "")
+    if parsed is None or parsed.type not in NAMED_TYPES:
+        return False
+    version = parsed.version or component.version or ""
+    names = {n.lower() for n in advisory_names(component.name, parsed)}
+    entries = [a for a in record["affected"] if a["name"].lower() in names]
+
+    def past(until: list[str]) -> bool:
+        order = versions.compare(version, until[1], parsed.type) if until else None
+        return order is not None and (order > 0 or (order == 0 and until[0] == "<"))
+
+    return bool(entries) and all(past(a["until"]) for a in entries)
+
+
+def _is_for_release(record: dict[str, Any], component: Component) -> bool:
+    """Whether ``record`` is about the component's release and build of an rpm; true for any other package.
+
+    OSV was asked about all of Red Hat, so its answer has what other releases,
+    extended support and other products fixed in a later version. It also
+    takes a fix in a module for one of the package outside it, see
+    :func:`versions.other_build`.
+    """
+    parsed = parse_purl(component.purl or "")
+    package = distro_package(parsed)
+    if package is None or parsed is None or parsed.type != "rpm":
+        return True
+    names = advisory_names(component.name, parsed)
+    return any(
+        a["name"] in names and covers_release(package, a["ecosystem"])
+        and versions.in_ranges(package.version, a["ranges"], "rpm")
+        for a in record["affected"]
+    )  # fmt: skip
 
 
 def _unversioned(version: str) -> bool:
@@ -300,41 +345,24 @@ def _named(ecosystem: str, name: str, version: str) -> dict[str, Any]:
     return {"package": package, "version": version} if version else {"package": package}
 
 
-def _action(component: Component) -> tuple[str, str] | None:
-    """The name and version of a GitHub Action, ``None`` for anything else. No version when it is a commit or branch.
-
-    ``v4`` and ``v4.1`` are tags that move to the newest release of that line.
-    """
-    parsed = parse_purl(component.purl) if component.purl else None
-    if parsed is None or not (
-        parsed.type == "githubactions"
-        or (parsed.type == "github" and any(".github/" in str(v) or str(v).endswith(("action.yml", "action.yaml")) for v in component.properties.values()))
-    ):
-        return None
-    version = (parsed.version or component.version or "").removeprefix("v")
-    if not re.fullmatch(r"\d{1,6}(?:\.\d+)*", version):
-        version = ""
-    elif version.count(".") < 2:
-        version += ".999999" * (2 - version.count("."))
-    return "/".join([*(parsed.namespace or "").split("/"), parsed.name][:2]), version
-
-
 def _why_not(component: Component) -> str:
     parsed = parse_purl(component.purl) if component.purl else None
     if parsed is None:
         return "no package URL"
     if _unversioned(parsed.version or component.version or ""):
         return "no version"
-    if _action(component) is not None:
+    if action_of(component) is not None:
         return "GitHub Action pinned to a commit or branch"
     if parsed.type in ("deb", "apk", "rpm"):
-        return f"{parsed.type} package of a distribution or release OSV does not cover"
+        return f"{parsed.type} package of a distribution or release that `scan` does not cover"
     return "no source repository" if parsed.type in _BY_REPOSITORY else f"no advisories for {parsed.type} packages"
 
 
-def _vulnerabilities(queries: list[dict[str, Any]], http: RegistryClient, pool: ThreadPoolExecutor) -> list[list[str]]:
-    """The advisory ids for each query."""
-    found: list[list[str]] = [[] for _ in queries]
+def _vulnerabilities(
+    queries: list[dict[str, Any]], http: RegistryClient, pool: ThreadPoolExecutor
+) -> list[list[str] | None]:
+    """The advisory ids for each query, ``None`` for one that OSV cannot read."""
+    found: list[list[str] | None] = [[] for _ in queries]
 
     def ask(indexes: list[int]) -> None:
         pages = {i: "" for i in indexes}
@@ -343,14 +371,25 @@ def _vulnerabilities(queries: list[dict[str, Any]], http: RegistryClient, pool: 
                 return
             order = list(pages)
             body = {"queries": [{**queries[i], **({"page_token": pages[i]} if pages[i] else {})} for i in order]}
-            answer = http.fetch(f"{_OSV}/querybatch", body=body).value
-            results = answer.get("results") if isinstance(answer, dict) else None
+            reply = http.fetch(f"{_OSV}/querybatch", body=body)
+            if reply.malformed:  # it refuses all of them for one malformed package URL
+                if len(order) == 1:
+                    found[order[0]] = None
+                    return
+                for index in order:
+                    found[index] = []
+                ask(order[: len(order) // 2])
+                ask(order[len(order) // 2 :])
+                return
+            results = reply.value.get("results") if isinstance(reply.value, dict) else None
             if not isinstance(results, list) or len(results) != len(order):
                 raise RegistryUnreachableError("OSV gave no usable answer")
             pages = {}
             for index, entry in zip(order, results, strict=True):
                 entry = entry if isinstance(entry, dict) else {}
-                found[index] += [v["id"] for v in entry.get("vulns") or [] if isinstance(v.get("id"), str)]
+                found[index] = [
+                    *(found[index] or []), *(v["id"] for v in entry.get("vulns") or [] if isinstance(v.get("id"), str))
+                ]  # fmt: skip
                 if entry.get("next_page_token"):
                     pages[index] = str(entry["next_page_token"])
 
@@ -364,7 +403,7 @@ def _records(
     def read(advisory: str) -> dict[str, Any] | None:
         if not re.fullmatch(r"[\w.:-]{1,100}", advisory):
             return None
-        key = f"osv-2//{advisory}"
+        key = f"osv-4//{advisory}"
         kept = cache.get(key) if cache is not None else None
         if kept is not None:
             return kept
@@ -380,6 +419,10 @@ def _records(
     return {i: r for i, r in zip(wanted, pool.map(read, wanted), strict=True) if r is not None}
 
 
+#: Ecosystems whose answers are checked again here, see :func:`_is_past` and :func:`_is_for_release`.
+_WITH_RANGES = ("GitHub Actions", "Red Hat:", "Rocky Linux", "AlmaLinux")
+
+
 def _slim(record: dict[str, Any]) -> dict[str, Any]:
     """The parts of an OSV record used here; some list every version ever published."""
     specific = record.get("database_specific")
@@ -388,6 +431,9 @@ def _slim(record: dict[str, Any]) -> dict[str, Any]:
     releases = []
     for entry in record.get("affected") or []:
         package = entry.get("package") or {}
+        ecosystem = package.get("ecosystem") or ""
+        if ecosystem.startswith("Red Hat:") and not ecosystem.startswith("Red Hat:enterprise_linux:"):
+            continue  # extended support and other products, up to hundreds in one advisory
         ranges = entry.get("ranges") or []
         events = [e for r in ranges for e in r.get("events") or []]
         # A record made from a CVE has commits, and the release each belongs to beside them.
@@ -407,10 +453,11 @@ def _slim(record: dict[str, Any]) -> dict[str, Any]:
         affected.append(
             {
                 "name": package.get("name") or "",
-                "ecosystem": package.get("ecosystem") or "",
+                "ecosystem": ecosystem,
                 "fixed": list(dict.fromkeys(re.sub(r"^\D+", "", f) or f for f in fixes))[:50],
                 "severity": entry.get("severity") or [],
-                "ranges": bounded_ranges(entry)[:50] if package.get("ecosystem") == "GitHub Actions" else [],
+                "ranges": bounded_ranges(entry)[:50] if ecosystem.startswith(_WITH_RANGES) else [],
+                "until": last_known_affected(entry),
             }
         )
     return {
@@ -419,7 +466,7 @@ def _slim(record: dict[str, Any]) -> dict[str, Any]:
         "label": str((specific if isinstance(specific, dict) else {}).get("severity") or ""),
         "withdrawn": bool(record.get("withdrawn")), "unmaintained": bool(affected) and all(
             (e.get("database_specific") or {}).get("informational") == "unmaintained" for e in record["affected"]
-        ), "affected": affected[:200], "releases": releases[:200],
+        ), "affected": affected[:1000], "releases": releases[:200],
     }  # fmt: skip
 
 
@@ -485,6 +532,7 @@ def _finding(component: Component, names: set[str], records: list[dict[str, Any]
         summary=next((r["summary"] for r in records if r["summary"]), ""),
         fixed=_fix(rows, occurrence),
         aliases=sorted(names - {name}),
+        covers=sorted({c for r in records for c in r["upstream"] if c.startswith("CVE-")} - names),
         optional=component.scope in ("optional", "excluded"),
     )
 
@@ -550,7 +598,7 @@ def _mark_exploited(result: ScanResult, http: RegistryClient, cache: LookupCache
     if not exploited:
         result.problems.append("CISA's list of exploited vulnerabilities could not be read")
     for finding in result.findings:
-        finding.exploited = bool(exploited & {finding.id, *finding.aliases})
+        finding.exploited = bool(exploited & {finding.id, *finding.aliases, *finding.covers})
 
 
 # ------------------------------------------------------------------ support
@@ -562,7 +610,7 @@ def _support_table(document: dict[str, Any]) -> dict[str, Any]:
     for product in document.get("result") or []:
         purls = [
             i["id"].lower() for i in product.get("identifiers") or []
-            if i.get("type") == "purl" and i["id"][4:].split("/")[0] in {*_BY_NAME, *_BY_REPOSITORY}
+            if i.get("type") == "purl" and i["id"][4:].split("/")[0] in {*NAMED_TYPES, *_BY_REPOSITORY}
         ]  # fmt: skip
         if not purls and product.get("category") != "os":
             continue
@@ -605,7 +653,7 @@ def _check_support(
     for component in [*root, *components]:
         parsed = parse_purl(component.purl) if component.purl else None
         if parsed is not None and parsed.type in ("deb", "apk", "rpm"):
-            package = distro_package(parsed)
+            package = distro_package(parsed) if parsed.type != "rpm" else None
             system, _, release = (parsed.qualifiers or {}).get("distro", "").rpartition("-")
             if package is not None and package.release:
                 system, release = package.distro, package.release.lstrip("v")

@@ -9,7 +9,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
-from sbombox_core.generate import GENERATORS, generate_with_report, plan_generators
+from sbombox_core.generate import GENERATORS, _new_enough, _run_generator, generate_with_report, plan_generators
 
 _NPM_CDX = {
     "bomFormat": "CycloneDX",
@@ -110,6 +110,42 @@ def test_builtin_generators_leave_dev_dependencies_out() -> None:
     assert "--omit" in GENERATORS["npm-sbom"]["args"]
     assert "--prod" in GENERATORS["pnpm-sbom"]["args"]
     assert "--no-dev" in GENERATORS["uv-cyclonedx"]["args"]
+    # A project can name more groups than ``dev`` that uv installs by default.
+    assert "--no-default-groups" in GENERATORS["uv-cyclonedx"]["args"]
+
+
+def test_cdxgen_is_told_to_leave_out_what_maven_tests_need(tmp_path: Path) -> None:
+    (tmp_path / "pom.xml").write_text("<project/>")
+    seen: list[dict[str, str] | None] = []
+
+    def run(cmd, **kwargs):
+        seen.append(kwargs.get("env"))
+        Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps(_NPM_CDX))
+        return MagicMock(returncode=0)
+
+    for include_dev in (False, True):
+        with patch("sbombox_core.generate.subprocess.run", side_effect=run), patch("sbombox_core.generate._resolve_command", side_effect=_available("cdxgen")):
+            _run_generator(GENERATORS["cdxgen"], tmp_path, "cyclonedx-1.6", include_dev=include_dev)
+    assert (seen[0] or {}).get("CDX_MAVEN_INCLUDE_TEST_SCOPE") == "false"
+    assert "CDX_MAVEN_INCLUDE_TEST_SCOPE" not in (seen[1] or {})
+
+
+@pytest.mark.parametrize(("file", "installs"), [("package.json", False), ("requirements.txt", False), ("composer.json", False), ("pom.xml", True),
+                                                 ("app/build.gradle.kts", True), ("src/A/A.csproj", True), ("node_modules/x/pom.xml", False)])  # fmt: skip
+def test_cdxgen_installs_nothing_into_the_project(tmp_path: Path, file: str, installs: bool) -> None:
+    """The option also stops it running Maven, Gradle and MSBuild, which know the packages of their projects."""
+    (tmp_path / file).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / file).write_text("{}")
+    seen: list[str] = []
+
+    def run(cmd, **_):
+        seen.extend(cmd)
+        Path(cmd[cmd.index("-o") + 1]).write_text(json.dumps(_NPM_CDX))
+        return MagicMock(returncode=0)
+
+    with patch("sbombox_core.generate.subprocess.run", side_effect=run), patch("sbombox_core.generate._resolve_command", side_effect=_available("cdxgen")):
+        _run_generator(GENERATORS["cdxgen"], tmp_path, "cyclonedx-1.6")
+    assert ("--no-install-deps" not in seen) is installs
 
 
 # --------------------------------------------------------------- running
@@ -136,7 +172,28 @@ def test_npm_sbom_output_is_read_from_stdout(tmp_path: Path) -> None:
     assert not (tmp_path / ".sbombox-output.json").exists()
 
 
-def test_old_npm_falls_back_to_cyclonedx_npm(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("version", "has_sbom"),
+    [
+        ((8, 19, 4), False),
+        ((9, 5, 0), False),
+        ((9, 8, 1), False),
+        ((9, 9, 0), True),
+        ((9, 9, 4), True),
+        ((10, 0, 0), False),
+        ((10, 1, 0), False),
+        ((10, 2, 0), True),
+        ((12, 2, 0), True),
+        (None, False),
+    ],
+)
+def test_npm_sbom_runs_only_on_releases_that_have_it(version: tuple[int, ...] | None, has_sbom: bool) -> None:
+    with patch("sbombox_core.generate._tool_version", return_value=version):
+        assert _new_enough(GENERATORS["npm-sbom"]) is has_sbom
+
+
+@pytest.mark.parametrize("version", [(8, 19, 4), (9, 5, 0), (10, 1, 0)])
+def test_npm_without_sbom_falls_back_to_cyclonedx_npm(tmp_path: Path, version: tuple[int, ...]) -> None:
     _npm_project(tmp_path)
     calls: list[list[str]] = []
 
@@ -148,7 +205,7 @@ def test_old_npm_falls_back_to_cyclonedx_npm(tmp_path: Path) -> None:
     with (
         patch("sbombox_core.generate.subprocess.run", side_effect=run),
         patch("sbombox_core.generate._resolve_command", side_effect=_available("npm", "cyclonedx-npm")),
-        patch("sbombox_core.generate._tool_version", return_value=(8, 19, 4)),
+        patch("sbombox_core.generate._tool_version", return_value=version),
     ):
         result = generate_with_report(tmp_path, ["npm"])
 
@@ -169,6 +226,57 @@ def test_stale_lockfile_error_is_explained(tmp_path: Path) -> None:
         pytest.raises(RuntimeError, match=r"Run `npm install`, commit package-lock.json"),
     ):
         generate_with_report(tmp_path, ["npm"])
+
+
+#: What npm prints on stdout, with exit code 0, for a command it does not have.
+_UNKNOWN_COMMAND = b'Unknown command: "sbom"\n\nTo see a list of supported npm commands, run:\n  npm help\n'
+
+
+@pytest.mark.parametrize(
+    "output",
+    [_UNKNOWN_COMMAND, b'{"bomFormat": "CycloneDX", "comp', b"\n", b'{"ok": true}'],
+    ids=["unknown-command", "truncated", "blank", "not-an-sbom"],
+)
+def test_unreadable_output_falls_through(tmp_path: Path, output: bytes) -> None:
+    _npm_project(tmp_path)
+    calls: list[str] = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd[0])
+        if cmd[0] == "npm":
+            return MagicMock(returncode=0, stdout=output)
+        _out(cmd).write_bytes(output if cmd[0] == "cyclonedx-npm" else json.dumps(_NPM_CDX).encode())
+        return MagicMock(returncode=0)
+
+    with (
+        patch("sbombox_core.generate.subprocess.run", side_effect=run),
+        patch("sbombox_core.generate._resolve_command", side_effect=_available("npm", "cyclonedx-npm", "syft")),
+        patch("sbombox_core.generate._tool_version", return_value=(12, 2, 0)),
+    ):
+        result = generate_with_report(tmp_path, ["npm"])
+
+    assert calls == ["npm", "cyclonedx-npm", "syft"]
+    assert result.generator == "syft"
+
+
+def test_unreadable_output_from_every_generator_names_each(tmp_path: Path) -> None:
+    _npm_project(tmp_path)
+
+    def run(cmd, **kwargs):
+        if cmd[0] != "npm":
+            _out(cmd).write_bytes(_UNKNOWN_COMMAND)
+        return MagicMock(returncode=0, stdout=_UNKNOWN_COMMAND)
+
+    with (
+        patch("sbombox_core.generate.subprocess.run", side_effect=run),
+        patch("sbombox_core.generate._resolve_command", side_effect=_available("npm", "syft")),
+        patch("sbombox_core.generate._tool_version", return_value=(12, 2, 0)),
+        pytest.raises(RuntimeError) as caught,
+    ):
+        generate_with_report(tmp_path, ["npm"])
+
+    assert "Generator npm sbom did not produce a readable SBOM: " in str(caught.value)
+    assert "Generator syft did not produce a readable SBOM: " in str(caught.value)
 
 
 def test_empty_builtin_sbom_falls_through(tmp_path: Path) -> None:
@@ -274,10 +382,16 @@ def test_a_passed_over_builtin_command_is_explained(
 
 
 def test_a_failed_builtin_command_is_explained(tmp_path: Path) -> None:
-    error = b"npm error code EINVALIDPURLTYPE\nnpm error Invalid type \"range\" of package \"demo@\".\nnpm error log"
+    error = b"npm error code EDEMO\nnpm error The demo is broken.\nnpm error log"
     assert _generate_with_syft(_npm_project(tmp_path), (12, 2, 0), "npm", error=error) == [
-        'npm sbom was not used because it failed: Invalid type "range" of package "demo@".'
+        "npm sbom was not used because it failed: The demo is broken."
     ]
+
+
+def test_a_package_without_a_version_is_named_when_npm_fails_even_so(tmp_path: Path) -> None:
+    error = b"npm error code EINVALIDPURLTYPE\nnpm error Invalid type \"range\" of package \"demo@\".\nnpm error log"
+    [said] = _generate_with_syft(_npm_project(tmp_path), (12, 2, 0), "npm", error=error)
+    assert "none or an invalid one: package.json." in said and said.endswith("and try again.")
 
 
 def test_an_empty_builtin_sbom_is_explained(tmp_path: Path) -> None:

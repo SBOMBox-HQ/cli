@@ -1,14 +1,14 @@
 name: FSCT SBOM Quality Criteria
 version: "3"
 description: >
-  Fraunhofer SBOM Quality Criteria v3 - defines quality levels for SBOMs
-  covering format, completeness, dependency graph, and metadata.
+  Framing Software Component Transparency, third edition: the baseline
+  attributes an SBOM should carry for each component and for itself.
 requirements:
   - id: fsct-1
     title: "SBOM format (CycloneDX or SPDX)"
     section_ref: "1"
     level: required
-    check: valid_format
+    check: format_name
   - id: fsct-2
     title: "Component name"
     section_ref: "2.1"
@@ -40,7 +40,7 @@ requirements:
     level: required
     check: dependency_graph
   - id: fsct-8
-    title: "SBOM metadata (author, timestamp, tool)"
+    title: "SBOM timestamp"
     section_ref: "4.1"
     level: required
     check: metadata_timestamp

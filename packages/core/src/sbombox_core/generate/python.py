@@ -12,8 +12,8 @@ or suppliers from a lockfile alone. This module fills, in order of trust:
 3. The same for third-party packages from an installed environment
    (``.venv`` in the project or workspace root), when its version matches.
 4. Optionally, for packages that are from PyPI as far as
-   :mod:`sbombox_core.generate.sources` can tell, what is still missing from PyPI's JSON API (one request per
-   package, escaped and with a timeout; stops at the first network failure)
+   :mod:`sbombox_core.generate.sources` can tell, what is still missing: from deps.dev, up to 100 packages per request, and then
+   from PyPI's JSON API (one request per package, escaped and with a timeout; stops at the first network failure)
    or from the local cache of its answers.
 
 Nothing already in a component is overwritten. Files from the scanned
@@ -22,6 +22,7 @@ repository are only parsed, never executed, and symlinks are not followed.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -35,9 +36,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from sbombox_core.enrich.pypi_metadata import apply_metadata, metadata_from_pypi_json, sdist_sha256
-from sbombox_core.model.common import Hash
+from sbombox_core.model.common import Hash, LicenseChoice
+from sbombox_core.util.licenses import is_valid_spdx_license, normalize_license_expression
+from sbombox_core.util.links import add_source_link
 from sbombox_core.util.purl import parse_purl
-from sbombox_core.util.supplier import SOURCE_PACKAGE_METADATA
+from sbombox_core.util.supplier import SOURCE_PACKAGE_METADATA, fill_supplier
 
 if TYPE_CHECKING:
     from sbombox_core.enrich.cache import LookupCache
@@ -63,6 +66,7 @@ MAX_LOCKFILE_BYTES = 64 * 1024 * 1024
 MAX_METADATA_BYTES = 1024 * 1024
 #: Parent directories searched for a uv workspace's ``uv.lock``.
 MAX_WORKSPACE_DEPTH = 8
+_NAME = re.compile(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?")
 #: PyPI's JSON API.
 PYPI_JSON = "https://pypi.org/pypi/{name}/{version}/json"
 #: The ``info`` fields of a PyPI answer that are used, and so kept in the cache.
@@ -348,14 +352,41 @@ def _from_pypi(
     if not todo:
         return
     from sbombox_core.enrich.client import RegistryClient, RegistryUnreachableError, host_limit
+    from sbombox_core.enrich.registries import facts_from_address, lookup, prefetch
 
     lock = threading.Lock()
+
+    def batched(component: Component, release: LockedRelease | None) -> bool:
+        """Whether deps.dev is asked first. It has no digests, which PyPI's one answer has with everything else.
+
+        They also show whether a package is the public one of that name, where a file does not say it is from PyPI.
+        """
+        certain = not details.withheld and (release is None or release.registry is not None or not release.hashes)
+        return certain and "hash" not in _missing(component) and _NAME.fullmatch(canonical_name(component.name)) is not None
+
+    def from_deps_dev(component: Component, http: RegistryClient) -> bool:
+        """Fill what deps.dev knows; whether that is all."""
+        needs = _missing(component)
+        facts = lookup("pypi", None, canonical_name(component.name), component.version or "", http, needs, cache)
+        with lock:
+            details.from_cache += facts.cached
+            if not component.licenses and facts.licenses:
+                stated = " AND ".join(f"({x})" if " " in x and len(facts.licenses) > 1 else x for x in facts.licenses)
+                if is_valid_spdx_license(stated):
+                    component.licenses = [LicenseChoice(expression=normalize_license_expression(stated))]
+            changed = fill_supplier(component, facts.supplier, facts.supplier_source, facts.supplier_url)
+            changed = add_source_link(component, facts.source_repo) or changed
+            if not (missing := _missing(component)):
+                details.from_registry += changed or missing != needs
+        return not missing
 
     def fetch(item: tuple[Component, LockedRelease | None]) -> None:
         component, release = item
         if http.stopped:
             return
         try:
+            if batched(component, release) and from_deps_dev(component, http):
+                return
             answer, cached = _pypi_release(component.name, component.version or "", http, cache)
         except RegistryUnreachableError as exc:
             with lock:
@@ -370,7 +401,10 @@ def _from_pypi(
             if release is not None and release.hashes and published and published.isdisjoint(release.hashes):
                 details.mismatched.append(f"{component.name} {component.version}")
                 return
-            changed = apply_metadata(component, metadata_from_pypi_json(info))
+            metadata = metadata_from_pypi_json(info)
+            owner = facts_from_address("pypi", None, component.name, metadata.get("source_repo"))
+            changed = fill_supplier(component, owner.supplier, owner.supplier_source, owner.supplier_url)
+            changed = apply_metadata(component, metadata) or changed
             if not component.description and isinstance(info.get("summary"), str):
                 component.description = info["summary"][:500]
             if not component.hashes:
@@ -385,10 +419,20 @@ def _from_pypi(
         RegistryClient(client) as http,
         ThreadPoolExecutor(max_workers=host_limit("pypi.org")) as pool,
     ):
+        with contextlib.suppress(RegistryUnreachableError):
+            asked: list[tuple[str, str | None, str, str, set[str]]] = [
+                ("pypi", None, canonical_name(c.name), c.version or "", _missing(c)) for c, r in todo if batched(c, r)
+            ]
+            prefetch(asked, http, cache)
         list(pool.map(fetch, todo))
     details.throttled, details.slowed = http.skipped_hosts, http.slowed_hosts
     if http.answered_hosts:  # else ``registry_error`` says it
         details.unreachable = http.unreachable_hosts
+
+
+def _missing(component: Component) -> set[str]:
+    has = {"license": component.licenses, "supplier": component.supplier and component.supplier.name, "hash": component.hashes}
+    return {need for need, value in has.items() if not value}
 
 
 def _pypi_release(
@@ -397,7 +441,7 @@ def _pypi_release(
     """``{"info": ..., "files": ...}`` for one release, and whether the cache had it."""
     from sbombox_core.enrich import _seg
 
-    key = f"pypi//{canonical_name(name)}@{version}"
+    key = f"pypi.org//{canonical_name(name)}@{version}"  # another answer than deps.dev's
     stored = _pypi_answer(cache.get(key)) if cache is not None else None
     if stored is not None:
         return stored, True

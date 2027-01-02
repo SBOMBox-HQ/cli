@@ -12,6 +12,7 @@ from typing import Any
 
 from sbombox_core.parse.sniff import normalize_spec_version
 from sbombox_core.parse.spdx import _as_list, _infer_spec_version, _ref, _text, normalize_relationship_type
+from sbombox_core.util.licenses import OTHERS_REFERENCE
 
 #: SPDX 3 relationship types with another name in SPDX 2.
 _RELATIONSHIPS = {
@@ -61,6 +62,7 @@ class _Reader:
         self.by_id = {ref: e for e in elements if (ref := _id(e))}
         #: Licences the document defines itself, in the SPDX 2 shape.
         self.custom: dict[str, dict[str, Any]] = {}
+        self.documents: dict[str, str] = {}
 
     def _element(self, value: Any) -> dict[str, Any]:
         """An element written in place, or the one an id names."""
@@ -109,6 +111,7 @@ class _Reader:
         document["packages"] = [*packages.values(), *unnamed]
         document["relationships"] = kept
         document["hasExtractedLicensingInfos"] = list(self.custom.values())
+        document["externalDocumentRefs"] = [{"externalDocumentId": r, "spdxDocument": u} for r, u in self.documents.items()]
         if phases:
             document["lifecycles"] = list(dict.fromkeys(phases))
         return document
@@ -184,6 +187,9 @@ class _Reader:
         for entry in _as_list(_field(element, "customIdToUri")):
             key = _text(entry.get("key")) if isinstance(entry, dict) else None
             custom = self._element(entry.get("value")) if key else {}
+            if key and (other := OTHERS_REFERENCE.fullmatch(key)) and isinstance(entry.get("value"), str):
+                self.documents[other[1]] = entry["value"].removesuffix(f"#{other[2]}")
+                continue
             if key and custom:
                 self.custom[key] = {
                     "licenseId": key,

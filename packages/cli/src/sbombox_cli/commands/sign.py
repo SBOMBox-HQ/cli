@@ -18,6 +18,7 @@ from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 console = Console(stderr=True)
 EXIT_USAGE = 2
@@ -45,10 +46,10 @@ def sign_sbom(path: Path, *, staging: bool = False) -> Path:
     try:
         bundle = sign_file(path, identity_token(), staging=staging)
     except SigningUnavailable as exc:
-        console.print(f"[red]Cannot sign:[/red] {exc}")
+        console.print(f"[red]Cannot sign:[/red] {escape(str(exc))}")
         raise typer.Exit(code=EXIT_AUTH) from exc
     except Exception as exc:  # noqa: BLE001 - network or Fulcio/Rekor errors
-        console.print(f"[red]Signing failed:[/red] {exc}")
+        console.print(f"[red]Signing failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=EXIT_AUTH) from exc
     console.print(f"[green]Signed[/green] {path} → {bundle}")
     return bundle
@@ -89,7 +90,7 @@ def verify(
         try:
             claimed_subject, claimed_issuer = claimed_identity(bundle_text)
         except VerificationFailed as exc:
-            console.print(f"[red]Signature does not verify:[/red] {exc}")
+            console.print(f"[red]Signature does not verify:[/red] {escape(str(exc))}")
             raise typer.Exit(code=EXIT_VERIFY) from exc
         if not identity:
             # Any GitHub or GitLab user can produce a valid signature; only the identity says whose it is.
@@ -112,7 +113,7 @@ def verify(
             sbom_path.read_bytes(), bundle_text, issuers=(issuer,), identity=identity, staging=staging
         )
     except VerificationFailed as exc:
-        console.print(f"[red]Signature does not verify:[/red] {exc}")
+        console.print(f"[red]Signature does not verify:[/red] {escape(str(exc))}")
         raise typer.Exit(code=EXIT_VERIFY) from exc
     if as_json:
         typer.echo(json.dumps(who.as_dict()))

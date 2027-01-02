@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -285,6 +286,26 @@ sample("*[Tt]hird[Pp]arty[Nn]otice*", NOTICES, "pkg:generic/tool@1.2.0", name="T
 sample("THIRD[-_]PARTY[-_]NOTICE*", NOTICES, "pkg:generic/tool@1.2.0", name="THIRD-PARTY-NOTICES.txt")
 sample("third[-_]party[-_]notice*", NOTICES, "pkg:generic/tool@1.2.0", name="third_party_notices.md")
 
+sample("deps.txt", "#name;address;digest\nabseil_cpp;https://github.com/abseil/abseil-cpp/archive/refs/tags/20250814.0.zip;" + "a" * 40 + "\n",
+       "pkg:github/abseil/abseil-cpp@20250814.0")
+sample("versions.txt", """ARROW_ZSTD_BUILD_VERSION=v1.5.7
+ARROW_ZSTD_BUILD_SHA256_CHECKSUM=""" + "b" * 64 + """
+DEPENDENCIES=(
+  "ARROW_ZSTD_URL zstd-${ARROW_ZSTD_BUILD_VERSION}.tar.gz https://github.com/facebook/zstd/archive/${ARROW_ZSTD_BUILD_VERSION}.tar.gz"
+)
+""", "pkg:github/facebook/zstd@v1.5.7")
+sample("*.version", "## source build\nCURL_VER := 8.15.0\n", "pkg:generic/curl@8.15.0", name="curl.version")
+sample("foreign-resources.yaml", """jquery:
+  type: file
+  version: 3.7.1
+  src: https://code.jquery.com/jquery-3.7.1.js
+  license: MIT
+vue:
+  version: 3.5.13
+  src: https://registry.npmjs.org/vue/-/vue-3.5.13.tgz
+""", "pkg:npm/jquery@3.7.1", "pkg:npm/vue@3.5.13")
+
+
 def bare(purl: str, expected: set[str]) -> str:
     """The purl, without its qualifiers where the sample does not name them."""
     from urllib.parse import unquote
@@ -517,3 +538,11 @@ def test_a_version_the_file_states_goes_before_the_commit_in_the_address(tmp_pat
         f'.{{ .dependencies = .{{ .z2d = .{{ .url = "https://files.example.org/z2d-{A}.tar.gz", .hash = "z2d-0.13.2-{"x" * 40}" }} }} }}')  # fmt: skip
     listings, _ = read_project(tmp_path)
     assert {c.name: c.version for x in listings for c in x.components} == {"scdoc": "1.11.4", "lcms2": "2.20", "z2d": "0.13.2"}
+
+
+def test_a_path_that_grows_in_a_dockerfile_does_not_fill_the_memory(tmp_path: Path) -> None:
+    lines = "".join(f'ENV PATH="$PATH:/opt/tool{n}:${{PATH}}"\nENV V{n}="$V{n - 1}$V{n - 1}"\n' for n in range(60))
+    (tmp_path / "Dockerfile").write_text(f"FROM alpine:3.20\n{lines}RUN echo $PATH $V59\n")
+    started = time.monotonic()
+    assert [c.name for listing in read_formats(tmp_path) for c in listing.components] == ["alpine"]
+    assert time.monotonic() - started < 2

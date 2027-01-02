@@ -272,6 +272,11 @@ def test_the_checksum_comes_from_nuget_orgs_catalogue(tmp_path: Path) -> None:
     entry = "https://api.nuget.org/v3/catalog0/data/2023.03.08.07.46.17/a.1.0.0.json"
     answers = {
         "https://api.nuget.org/v3-flatcontainer/a/1.0.0/a.nuspec": httpx.Response(200, text=_nuspec()),
+        "https://api.nuget.org/v3-flatcontainer/a/1.0.0/a.1.0.0.nupkg": httpx.Response(200),
+        "https://api.nuget.org/v3-flatcontainer/b/1.0.0/b.1.0.0.nupkg": httpx.Response(200),
+        "https://api.nuget.org/v3-flatcontainer/c/1.0.0/c.1.0.0.nupkg": httpx.Response(
+            200, headers={"x-ms-meta-SHA512": base64.b64encode(b"\x02" * 64).decode()}
+        ),
         "https://api.nuget.org/v3/registration5-gz-semver2/a/1.0.0.json": httpx.Response(200, json={"catalogEntry": entry}),
         entry: httpx.Response(200, json={
             "packageHash": base64.b64encode(b"\x01" * 64).decode(), "packageHashAlgorithm": "SHA512",
@@ -284,6 +289,8 @@ def test_the_checksum_comes_from_nuget_orgs_catalogue(tmp_path: Path) -> None:
             200, json={"catalogEntry": "https://elsewhere.test/v3/catalog0/data/1/b.json"}
         )
         assert lookup("nuget", None, "B", "1.0.0", http, {"hash"}).hash is None
+        # Most files say it themselves, which takes one quick request.
+        assert lookup("nuget", None, "C", "1.0.0", http, {"hash"}).hash == ("SHA-512", "02" * 64)
 
 
 def test_a_build_project_beside_the_solution_does_not_name_the_software(tmp_path: Path) -> None:
@@ -291,3 +298,95 @@ def test_a_build_project_beside_the_solution_does_not_name_the_software(tmp_path
     root = manifest_root(tmp_path, ["nuget"])
     assert root is not None
     assert root.name == "Product"
+
+
+def test_a_framework_that_a_build_tool_sets_does_not_hide_the_packages(tmp_path: Path) -> None:
+    arcade = '<Project><Import Project="Sdk.props" Sdk="Microsoft.DotNet.Arcade.Sdk"/></Project>'
+    _write(tmp_path, {
+        "global.json": '{"sdk": {"version": "9.0.100"}, "msbuild-sdks": {"Microsoft.DotNet.Arcade.Sdk": "10.0.0-beta.1"}}',
+        "Directory.Build.props": arcade,
+        "src/A/MyA.csproj": _project(_uses("A", "1.0.0"), framework="$(NetCurrent)"),
+        "src/B/MyB.csproj": _project(_uses("B", "1.0.0"), framework="$(NetFrameworkMinimum);$(NetMinimum)"),
+        "src/C/MyC.csproj": _project(_uses("C", "1.0.0"), framework="$(SetElsewhere)"),
+        "test/T/T.Tests.csproj": _project(_uses("Mock", "1.0.0"), framework="$(NetCurrent)"),
+    })  # fmt: skip
+    (tmp_path / "eng").mkdir()
+    (tmp_path / "eng/Versions.props").write_text("<Project><PropertyGroup><DVersion>4.0.0</DVersion></PropertyGroup></Project>")
+    _write(tmp_path, {"src/D/MyD.csproj": _project(_uses("D", "$(DVersion)"), framework="net462")})
+    needs = _nuspec(net8_0=["Of8 1.0.0"], net9_0=["Of9 1.0.0"], net10_0=["Of10 1.0.0"], net462=["Of462 1.0.0"])
+    found, _, _, _ = _resolve(tmp_path, {
+        **{f"{n} 1.0.0": needs for n in "ABC"}, **{f"Of{n} 1.0.0": _nuspec() for n in ("8", "9", "10", "462")}, "D 4.0.0": _nuspec(),
+    })  # fmt: skip
+    assert found.keys() - {"Microsoft.DotNet.Arcade.Sdk"} == {"A", "B", "C", "D", "Of10", "Of8", "Of462", "Of9"}
+    targets = {t.path.stem: t.framework.version for t in read_dotnet_project(ProjectFiles(tmp_path)).targets}
+    assert targets["MyA"] == (10, 0) and targets["MyC"] == (9, 0)
+
+
+def test_the_feeds_of_a_package_are_those_of_the_projects_that_use_it(tmp_path: Path) -> None:
+    def feeds(address: str) -> str:
+        return f'<configuration><packageSources><clear/><add key="f" value="{address}"/></packageSources></configuration>'
+
+    _write(tmp_path, {
+        "NuGet.config": feeds("https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet-public/nuget/v3/index.json"),
+        "src/App/App.csproj": _project(_uses("Open", "1.0.0"), _uses("Both", "1.0.0")),
+        "eng/internal/NuGet.config": feeds("https://pkgs.dev.azure.com/acme/_packaging/internal/nuget/v3/index.json"),
+        "eng/internal/Tools.csproj": _project(_uses("Acme.Secret", "1.0.0"), _uses("Both", "1.0.0")),
+    })  # fmt: skip
+    found, _, asked, _ = _resolve(tmp_path, {
+        "Open 1.0.0": _nuspec("Brought 1.0.0"), "Brought 1.0.0": _nuspec(), "Both 1.0.0": _nuspec(), "Acme.Secret 1.0.0": _nuspec(),
+    })  # fmt: skip
+    assert found.keys() == {"Open", "Brought", "Both", "Acme.Secret"}
+    assert not any("secret" in path.lower() for path in asked)
+    assert {n for n in ("open", "brought", "both") if f"/v3-flatcontainer/{n}/1.0.0/{n}.nuspec" in asked} == {"open", "brought", "both"}
+
+
+def test_a_version_that_only_another_public_feed_has_is_kept_and_followed(tmp_path: Path) -> None:
+    feed = "https://pkgs.dev.azure.com/dnceng/public/_packaging/tools/nuget/v3/index.json"
+    _write(tmp_path, {
+        "NuGet.config": f'<configuration><packageSources><clear/><add key="f" value="{feed}"/></packageSources></configuration>',
+        "App.csproj": _project(_uses("Early", "2.0.0-preview.1"), _uses("Gone", "1.0.0")),
+    })  # fmt: skip
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == feed:
+            return httpx.Response(200, json={"resources": [{"@type": "PackageBaseAddress/3.0.0", "@id": "https://pkgs.dev.azure.com/dnceng/public/flat/"}]})  # noqa: E501
+        return {
+            "/dnceng/public/flat/early/2.0.0-preview.1/early.nuspec": httpx.Response(200, text=_nuspec("Brought 1.0.0")),
+            "/v3-flatcontainer/early/index.json": httpx.Response(200, json={"versions": ["1.0.0", "3.0.0"]}),
+            "/v3-flatcontainer/gone/index.json": httpx.Response(200, json={"versions": ["1.5.0"]}),
+            "/v3-flatcontainer/brought/1.0.0/brought.nuspec": httpx.Response(200, text=_nuspec()),
+        }.get(request.url.path, httpx.Response(404))
+
+    sbom = _sbom([])
+    with httpx.Client(transport=httpx.MockTransport(answer)) as client:
+        complete_sbom(sbom, tmp_path, ["nuget"], registry=True, client=client)
+    assert {(c.name, c.version) for c in sbom.components if c.name != "app"} == {("Early", "2.0.0-preview.1"), ("Gone", "1.5.0"), ("Brought", "1.0.0")}  # noqa: E501
+
+
+def test_one_reference_can_name_several_packages(tmp_path: Path) -> None:
+    _write(tmp_path, {"App.csproj": _project(_uses("One; Two", "1.0.0"))})
+    assert _resolve(tmp_path, {"One 1.0.0": _nuspec(), "Two 1.0.0": _nuspec()})[0].keys() == {"One", "Two"}
+
+
+def test_a_feed_that_had_the_version_is_asked_first(tmp_path: Path) -> None:
+    feeds = [f"https://pkgs.dev.azure.com/dnceng/public/_packaging/{n}/nuget/v3/index.json" for n in ("a", "dotnet9", "dotnet12", "z")]
+    listed = "".join(f'<add key="{i}" value="{f}"/>' for i, f in enumerate(feeds))
+    _write(tmp_path, {"NuGet.config": f"<configuration><packageSources><clear/>{listed}</packageSources></configuration>"})
+    sources = PackageSources(ProjectFiles(tmp_path))
+    assert sources.nuget_feeds("X", None, "12.0.0-alpha.1")[0] == feeds[2]
+    sources.nuget_found("Y", "12.0.0-alpha.1", feeds[3])
+    assert sources.nuget_feeds("X", "pkg:nuget/X@12.0.0-alpha.1")[:2] == [feeds[3], feeds[2]]
+    sources.nuget_found("Z", "1.0.0", feeds[0])
+    sources.nuget_found("Z", "1.0.1", feeds[0])
+    assert sources.nuget_feeds("X", None, "5.0.0")[:2] == [feeds[0], feeds[3]]
+    sources.nuget_found("X", "5.0.0", None)
+    assert sources.nuget_feeds("x", None, "5.0.0") == []
+
+
+@pytest.mark.parametrize(("sdk", "named"), [("Aspire.AppHost.Sdk/9.5.0", ["Aspire.AppHost.Sdk"]), ("Microsoft.NET.Sdk;Godot.NET.Sdk", ["Godot.NET.Sdk"]),
+                                            ("Microsoft.NET.Sdk.Web", []), ("Microsoft.NET.Sdk.Razor", [])])  # fmt: skip
+def test_an_sdk_that_can_bring_packages_is_named(tmp_path: Path, sdk: str, named: list[str]) -> None:
+    _write(tmp_path, {"App.csproj": _project(_uses("A", "1.0.0"), sdk=sdk), "tests/App.Tests.csproj": _project(_uses("B", "1.0.0"), sdk="Other.Sdk/1.0.0")})
+    found, details, _, _ = _resolve(tmp_path, {"A 1.0.0": _nuspec()})
+    assert found == {"A": "1.0.0"}
+    assert details.other_sdks == named

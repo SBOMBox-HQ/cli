@@ -105,8 +105,7 @@ def test_score_categories_present():
 # ---------------------------------------------------------------------------
 
 
-def test_score_empty_sbom_low_grade():
-    """An SBOM with no components should score low (grade D or F)."""
+def test_an_sbom_without_components_is_not_graded():
     empty_cdx = {
         "bomFormat": "CycloneDX",
         "specVersion": "1.6",
@@ -125,8 +124,17 @@ def test_score_empty_sbom_low_grade():
     sbom = load(json.dumps(empty_cdx))
     result = score(sbom)
 
-    assert result.total < 6.0
-    assert result.grade in (Grade.D, Grade.F)
+    assert not result.graded
+    assert result.grade is Grade.NONE
+    assert result.total == 0.0  # a number, as older versions of the Action read it as one
+    assert not result.states_no_dependencies
+    assert result.meets(0) and not result.meets(5)
+
+    empty_cdx["dependencies"] = [{"ref": "app", "dependsOn": []}]
+    empty_cdx["compositions"] = [{"aggregate": "complete", "dependencies": ["app"]}]
+    result = score(load(json.dumps(empty_cdx)))
+    assert result.states_no_dependencies
+    assert not result.graded and result.meets(5)
 
 
 # ---------------------------------------------------------------------------

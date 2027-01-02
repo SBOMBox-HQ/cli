@@ -74,12 +74,28 @@ def parse_cyclonedx_json(data: dict) -> Sbom:
         "services": _as_list(data.get("services")),
         "external_references": _as_list(data.get("externalReferences")),
         "raw_data": data,
+        "states_no_dependencies": _states_none(data),
     }
 
     try:
         return Sbom.model_validate(payload)
     except Exception as exc:  # noqa: BLE001 - re-raised with document context
         raise SbomParseError(f"Could not read the CycloneDX document: {exc}") from exc
+
+
+def _states_none(data: dict) -> bool:
+    """Whether the dependencies of the described software are said to be complete, and there are none."""
+    root = _as_mapping(_as_mapping(data.get("metadata")).get("component")).get("bom-ref")
+    if not root or _as_list(data.get("components")):
+        return False
+    needs = [d for d in _as_list(data.get("dependencies")) if isinstance(d, dict) and d.get("ref") == root]
+    if any(_as_list(d.get("dependsOn")) for d in needs):
+        return False
+    return any(
+        isinstance(c, dict) and c.get("aggregate") == "complete"
+        and root in [_as_mapping(d).get("ref", d) for d in _as_list(c.get("dependencies"))]  # XML has elements
+        for c in _as_list(data.get("compositions"))
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -238,6 +254,7 @@ _LIST_CONTAINERS: dict[str, Callable[[etree._Element], Any]] = {
     "affects": _affects_element,
     "authors": _as_list_of_objects,
     "components": _as_list_of_objects,
+    "compositions": _as_list_of_objects,
     "contacts": _as_list_of_objects,
     "cwes": _as_list_of_text,
     "data": lambda el: [_dataflow_element(c) for c in _element_children(el)],

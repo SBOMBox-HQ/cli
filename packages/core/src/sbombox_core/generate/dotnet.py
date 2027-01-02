@@ -16,9 +16,11 @@ Test projects are left out. Packages a project keeps to itself
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import cache
@@ -29,10 +31,10 @@ from sbombox_core.generate.dotnet_frameworks import framework_version
 from sbombox_core.generate.lockfiles import MAX_MANIFEST_BYTES, LockedPackage, Lockfile
 from sbombox_core.generate.python import _read_text
 from sbombox_core.generate.ranges import RANGE
+from sbombox_core.util.substitute import substitute
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
-    from concurrent.futures import ThreadPoolExecutor
+    from collections.abc import Callable, Iterable, Iterator
 
     from sbombox_core.enrich.cache import LookupCache
     from sbombox_core.enrich.client import Answer, RegistryClient
@@ -45,6 +47,8 @@ _SAFE = re.compile(r"[A-Za-z0-9_][\w.+-]*")
 _MAX_IMPORTS = 200
 _MAX_ROUNDS = 60
 _MAX_PACKAGES = 20_000
+#: Projects resolved side by side.
+_AT_ONCE = 12
 #: Package property: only the project's own build needs it.
 OPTIONAL = "sbombox:nuget:private"
 _TEST_PACKAGES = {"microsoft.net.test.sdk", "xunit", "xunit.v3", "nunit", "mstest", "mstest.testframework", "tunit"}
@@ -200,6 +204,9 @@ class NuspecReader:
         may_ask: Callable[[str], bool] = lambda _: True,
         installed: Callable[[str, str], str | None] = lambda _name, _version: None,
         as_of: datetime | None = None,
+        users: dict[str, set[Path]] | None = None,
+        feeds: Callable[[str, str], list[str]] = lambda _name, _version: [],
+        found_in: Callable[[str, str, str | None], None] = lambda _name, _version, _feed: None,
     ) -> None:
         #: URL -> nuget.org's answer; licences and suppliers are in the same document.
         self.answers: dict[str, Answer] = {}
@@ -208,6 +215,12 @@ class NuspecReader:
         self._may_ask = may_ask
         self._installed = installed
         self._as_of = as_of
+        #: Name in lower case -> the folders of the projects that use the package.
+        self.users = users if users is not None else {}
+        #: The project's other public feeds that may have a package.
+        self._feeds = feeds
+        #: Told which of them had a package, or ``None`` when none did.
+        self._found_in = found_in
         #: The floating version, such as ``1.*``, a version was picked from.
         self.picked: dict[tuple[str, str], str] = {}
         self._read: dict[tuple[str, str], Nuspec | None] = {}
@@ -237,14 +250,31 @@ class NuspecReader:
         kept = self._cache.get(key) if self._cache is not None else None
         if kept is not None and isinstance(kept.get("groups"), dict):
             return Nuspec({k: [(n, r) for n, r in v] for k, v in kept["groups"].items()}, bool(kept.get("development")))
-        url = f"{_NUGET}/{name}/{version}/{name}.nuspec"
-        answer = self._client.fetch(url, accept_json=False)
-        if answer.final:
-            self.answers[url] = answer
+        answers = []
+        for feed, base in self._bases(name, version):
+            url = f"{base}/{name}/{version}/{name}.nuspec"
+            answer = self._client.fetch(url, accept_json=False)
+            answers.append(answer.final)
+            if answer.final:
+                self.answers[url] = answer
+            if isinstance(answer.value, str):
+                if feed:
+                    self._found_in(name, version, feed)
+                break
+        else:
+            if all(answers):
+                self._found_in(name, version, None)
         found = _parse_nuspec(answer.value) if isinstance(answer.value, str) else None
         if found is not None and self._cache is not None:
             self._cache.put(key, {"groups": found.groups, "development": found.development})
         return found
+
+    def _bases(self, name: str, version: str) -> Iterator[tuple[str, str]]:
+        """Where nuget.org keeps packages, then where the project's other public feeds do."""
+        from sbombox_core.enrich.registries import nuget_bases
+
+        yield "", _NUGET
+        yield from nuget_bases(lambda feed: self._client.fetch(feed).value, self._feeds(name, version))
 
     def versions(self, name: str) -> list[str]:
         """Every published version, from the lowest."""
@@ -274,7 +304,9 @@ class NuspecReader:
             if found:
                 self.picked[name.lower(), found] = f"{wanted.floating}*"
             return found
-        if wanted.low and not wanted.above and (self.nuspec(name, wanted.low) is not None or not self._may_ask(name)):
+        if wanted.low and not wanted.above and (
+            self.nuspec(name, wanted.low) is not None or not self._may_ask(name) or self._feeds(name, wanted.low)
+        ):
             return wanted.low
         published = [v for v in self.versions(name) if v in wanted]
         released = [v for v in published if "-" not in v] if "-" not in wanted.low else published
@@ -323,6 +355,35 @@ class Target:
     pruned: bool = False
     web: bool = False
     test: bool = False
+    #: SDKs that can bring packages of their own, which only a restore would tell.
+    sdks: set[str] = field(default_factory=set)
+
+
+_PROPERTY = re.compile(r"\$\(\s*([A-Za-z_][\w-]*)\s*\)")
+_ABOVE = re.compile(
+    r"\$\(\[MSBuild\]::(GetPathOfFileAbove|GetDirectoryNameOfFileAbove)\(\s*([^()]*?)\s*\)\)", re.I
+)
+
+
+@cache
+def _of_file(path: Path) -> dict[str, str]:
+    return {
+        "msbuildthisfiledirectory": f"{path.parent}/", "msbuildthisfile": path.name,
+        "msbuildthisfilename": path.stem, "msbuildthisfilefullpath": str(path),
+    }  # fmt: skip
+
+
+class _Node(list["_Node"]):
+    """An XML element, without what its ``Target`` elements do."""
+
+    __slots__ = ("attrib", "get", "tag", "text")
+
+    def __init__(self, node: Any) -> None:
+        super().__init__(_Node(n) for n in node if (tag := _tag(n)) and tag != "Target")
+        self.tag = _tag(node)
+        self.text: str | None = node.text
+        self.attrib: dict[str, str] = dict(node.attrib)
+        self.get = self.attrib.get
 
 
 class _Evaluation:
@@ -349,7 +410,7 @@ class _Evaluation:
         if document is None:
             return
         self.sdk = self.sdk or ";".join(
-            n.get("Name") or n.get("Sdk") or "" for n in document if _tag(n) in ("Sdk", "Import")
+            n.get("Name") or n.get("Sdk") or "" for n in document if n.tag in ("Sdk", "Import")
         )
         before = self._above(path.parent, "Directory.Build.props")
         if self.sdk and before is not None:
@@ -371,7 +432,9 @@ class _Evaluation:
     def _document(self, path: Path) -> Any:
         if path not in self._documents:
             text = _read_text(path, MAX_MANIFEST_BYTES)
-            self._documents[path] = _xml(text.lstrip("\ufeff")) if text else None
+            document = _xml(text.lstrip("\ufeff")) if text else None
+            # Kept as plain objects: every project reads the shared files again.
+            self._documents[path] = _Node(document) if document is not None else None
         return self._documents[path]
 
     def _file(self, path: Path) -> None:
@@ -383,36 +446,51 @@ class _Evaluation:
         if document is not None:
             self._nodes(document, path)
 
-    def _nodes(self, parent: Any, path: Path) -> None:
+    def _of_arcade(self) -> dict[str, str]:
+        """The frameworks that Microsoft's own build tools name; its version is that of .NET."""
+        major = _major(self._root, "msbuild-sdks", "Microsoft.DotNet.Arcade.Sdk")
+        if not major:
+            return {}
+        current, minimum = f"net{major}.0", f"net{max(major - 2, 5)}.0"
+        return {
+            "netcurrent": current, "netprevious": f"net{max(major - 1, 5)}.0", "netminimum": minimum,
+            "nettoolcurrent": current, "nettoolminimum": minimum, "netframeworkcurrent": "net481",
+            "netframeworkminimum": "net462", "netframeworktoolcurrent": "net472",
+        }  # fmt: skip
+
+    def _nodes(self, parent: _Node, path: Path) -> None:
         for node in parent:
-            tag = _tag(node)
+            tag = node.tag
             if tag not in ("PropertyGroup", "ItemGroup", "Import", "ImportGroup", "Choose", "When", "Otherwise"):
                 continue
             if self._holds(node.get("Condition"), path) is False:
                 continue
             if tag == "PropertyGroup":
                 for entry in node:
-                    name = _tag(entry).lower()
+                    name = entry.tag.lower()
                     if name and name not in self._global and self._holds(entry.get("Condition"), path):
                         self.properties[name] = self.fill(entry.text or "", path).strip()
             elif tag == "ItemGroup":
                 for entry in node:
                     if self._holds(entry.get("Condition"), path) is not False:
                         self._item(entry, path)
+            elif tag == "Import" and node.get("Sdk") == "Microsoft.DotNet.Arcade.Sdk":
+                self.properties = {**self._of_arcade(), **self.properties}
+                self._file(self._root / "eng" / "Versions.props")  # which it reads without being told
             elif tag == "Import":
                 target = self.fill(node.get("Project") or "", path).replace("\\", "/")
                 if target and "$(" not in target and "*" not in target and not node.get("Sdk"):
                     self._file(path.parent / target)
             elif tag == "Choose":
                 for branch in node:
-                    if _tag(branch) == "Otherwise" or self._holds(branch.get("Condition"), path):
+                    if branch.tag == "Otherwise" or self._holds(branch.get("Condition"), path):
                         self._nodes(branch, path)
                         break
             else:
                 self._nodes(node, path)
 
-    def _item(self, node: Any, path: Path) -> None:
-        tag = _tag(node)
+    def _item(self, node: _Node, path: Path) -> None:
+        tag = node.tag
         items = {
             "PackageReference": self.packages, "GlobalPackageReference": self.packages,
             "PackageVersion": self.central, "ProjectReference": self.projects,
@@ -421,7 +499,7 @@ class _Evaluation:
         if items is None:
             return
         data = {k.lower(): self.fill(v, path) for k, v in node.attrib.items()}
-        data.update({_tag(c).lower(): self.fill(c.text or "", path).strip() for c in node if _tag(c)})
+        data.update({c.tag.lower(): self.fill(c.text or "", path).strip() for c in node})
         if tag == "GlobalPackageReference":
             data.setdefault("privateassets", "all")
         for action in ("remove", "include", "update"):
@@ -433,16 +511,15 @@ class _Evaluation:
                 if action == "remove":
                     items.pop(key, None)
                 elif action == "include" or key in items:
-                    items[key] = {"include": name, **items.get(key, {}), **{k: v for k, v in data.items() if v}}
+                    items[key] = {**items.get(key, {}), **{k: v for k, v in data.items() if v}, "include": name}
 
     # ------------------------------------------------------------- expressions
 
     def fill(self, text: str, path: Path) -> str:
         """``$(Name)`` replaced; what cannot be told is left as it stands."""
-        own = {
-            "msbuildthisfiledirectory": f"{path.parent}/", "msbuildthisfile": path.name,
-            "msbuildthisfilename": path.stem, "msbuildthisfilefullpath": str(path),
-        }  # fmt: skip
+        if "$(" not in text:
+            return text
+        own = _of_file(path)
 
         def value(m: re.Match[str]) -> str:
             return own.get(m[1].lower(), self.properties.get(m[1].lower(), ""))
@@ -450,12 +527,10 @@ class _Evaluation:
         for _ in range(5):
             if "$(" not in text:
                 break
-            filled = re.sub(r"\$\(\s*([A-Za-z_][\w-]*)\s*\)", value, text)
-            filled = re.sub(
-                r"\$\(\[MSBuild\]::(GetPathOfFileAbove|GetDirectoryNameOfFileAbove)\(\s*([^()]*?)\s*\)\)",
-                lambda m: self._found_above(m[1], m[2], path), filled, flags=re.I,
-            )  # fmt: skip
-            if filled == text or len(filled) > 100_000:
+            filled = substitute(_PROPERTY, value, text)
+            if "$([" in filled:
+                filled = substitute(_ABOVE, lambda m: self._found_above(m[1], m[2], path), filled)
+            if filled == text:
                 break
             text = filled
         return text
@@ -472,7 +547,7 @@ class _Evaluation:
 
     def _holds(self, condition: str | None, path: Path) -> bool | None:
         """Whether an MSBuild condition is true; ``None`` when it cannot be told."""
-        if not (condition or "").strip():
+        if not condition or not condition.strip():
             return True
         return _Condition(self, condition or "", path).value()
 
@@ -488,15 +563,20 @@ class _Condition:
     def __init__(self, evaluation: _Evaluation, text: str, path: Path) -> None:
         self._evaluation = evaluation
         self._path = path
-        self._tokens: list[tuple[str, str]] = []
+        self._tokens = list(self._words(text))
+
+    @classmethod
+    @cache
+    def _words(cls, text: str) -> tuple[tuple[str, str], ...]:
+        found: list[tuple[str, str]] = []
         position = 0
         while position < len(text.rstrip()):
-            m = self._TOKEN.match(text, position)
+            m = cls._TOKEN.match(text, position)
             if m is None:
-                self._tokens = [("bad", "")]
-                break
-            self._tokens.append((m.lastgroup or "", m[m.lastgroup or 0]))
+                return (("bad", ""),)
+            found.append((m.lastgroup or "", m[m.lastgroup or 0]))
             position = m.end()
+        return tuple(found)
 
     def value(self) -> bool | None:
         try:
@@ -604,11 +684,33 @@ def _targets(path: Path, root: Path, documents: dict[Path, Any]) -> list[Target]
     names = list(dict.fromkeys(n for v in named.split(";") if (n := v.strip())))
     found = []
     frameworks = [(n, f) for n in names if (f := _framework(n)) is not None and f.family != "any"]
+    if not frameworks and (first.packages or first.projects):
+        # Set by a tool that is not in the project. What it uses is listed all the same.
+        assumed = f"net{_major(root, 'sdk', 'version') or 8}.0" if first.sdk else "net48"
+        frameworks = [(assumed, framework)] if (framework := _framework(assumed)) else []
     newest = max((f.version[0] for _, f in frameworks if f.family == "core"), default=0)
     for name, framework in frameworks:
         full = first if first.properties.get("targetframework") == name else _Evaluation(path, root, documents, name)
         found.append(_target(full, framework, newest))
     return found
+
+
+def _others_sdks(sdk: str) -> set[str]:
+    """The SDKs a project is built with that are not Microsoft's own. They can bring packages the project does not name."""
+    names = {part.partition("/")[0].strip() for part in sdk.split(";")}
+    return {n for n in names if n and not n.lower().startswith(("microsoft.net.sdk", "microsoft.build.", "microsoft.dotnet."))}
+
+
+def _major(root: Path, *keys: str) -> int:
+    """The first number of a version in ``global.json``, or 0."""
+    try:
+        value = json.loads(_read_text(root / "global.json", MAX_MANIFEST_BYTES) or "{}")
+        for key in keys:
+            value = value[key]
+    except (ValueError, TypeError, KeyError):
+        return 0
+    m = re.match(r"(\d{1,2})\.", value) if isinstance(value, str) else None
+    return int(m[1]) if m and int(m[1]) >= 5 else 0
 
 
 def _target(full: _Evaluation, framework: Framework, newest: int) -> Target:
@@ -618,7 +720,7 @@ def _target(full: _Evaluation, framework: Framework, newest: int) -> Target:
     central = {k: v["version"] for k, v in full.central.items() if v.get("version")} if (
         full.properties.get("managepackageversionscentrally", "").lower() == "true"
     ) else {}  # fmt: skip
-    target = Target(full.path, framework, central=central, pinned=on("centralpackagetransitivepinningenabled"))
+    target = Target(full.path, framework, central=central, pinned=on("centralpackagetransitivepinningenabled"), sdks=_others_sdks(full.sdk))
     for key, item in full.packages.items():
         version = item.get("versionoverride") or item.get("version") or central.get(key)
         private = "all" in re.split(r"[;,\s]+", item.get("privateassets", "").lower())
@@ -634,12 +736,18 @@ def _target(full: _Evaluation, framework: Framework, newest: int) -> Target:
     setting = full.properties.get("restoreenablepackagepruning", "").lower()
     target.pruned = setting == "true" or (setting != "false" and newest >= 10)
     target.web = "web" in full.sdk.lower().split(".") or "microsoft.aspnetcore.app" in full.frameworks
-    parts = full.path.parent.relative_to(full._root).parts
     target.test = (
         on("istestproject") or bool(_TEST_PACKAGES & set(full.packages)) or full.sdk.lower().startswith("mstest")
-        or _TEST_NAME.fullmatch(full.path.stem) is not None or any(_NOT_SHIPPED.fullmatch(p) for p in parts)
+        or _named_test(full.path, full._root)
     )  # fmt: skip
     return target
+
+
+def _named_test(path: Path, root: Path) -> bool:
+    """Whether the name of a project or the folders it is in say that it does not ship."""
+    return _TEST_NAME.fullmatch(path.stem) is not None or any(
+        _NOT_SHIPPED.fullmatch(p) for p in path.parent.relative_to(root).parts
+    )
 
 
 # ------------------------------------------------------------------ resolving
@@ -664,10 +772,10 @@ class DotnetProject:
         for target in self.targets:
             by_path.setdefault(target.path, []).append(target)
         assert lock.direct is not None
-        for target in self.targets:
-            if target.test:
-                continue
-            resolution = _Resolution(target, by_path, reader, pool)
+        shipping = [t for t in self.targets if not t.test]
+        with ThreadPoolExecutor(max_workers=_AT_ONCE) as projects:  # not `pool`: they wait for it
+            resolutions = list(projects.map(lambda t: _Resolution(t, by_path, reader, pool), shipping))
+        for target, resolution in zip(shipping, resolutions, strict=True):
             for key, version in resolution.versions.items():
                 name = resolution.names[key]
                 package = found.get((key, version))
@@ -727,6 +835,7 @@ class _Resolution:
     def _read_references(self, projects: dict[Path, list[Target]]) -> None:
         for key, reference in self._target.packages.items():
             self.names[key] = reference.name
+            self._reader.users.setdefault(key, set()).add(self._target.path.parent)
             if reference.private:
                 self._private.add(key)
             wanted = Range.read(reference.version)
@@ -754,6 +863,7 @@ class _Resolution:
                 ):
                     continue
                 self.names.setdefault(key, reference.name)
+                self._reader.users.setdefault(key, set()).add(self._target.path.parent)
                 if wanted is None:
                     self.unknown.add(reference.name)
                 else:
@@ -780,6 +890,7 @@ class _Resolution:
                         if other not in self._own and _contained(self._target, other, wanted):
                             continue
                         self.names.setdefault(other, name)
+                        self._reader.users.setdefault(other, set()).add(self._target.path.parent)
                         edges.setdefault(key, []).append(other)
                         if other not in self._own:
                             requests.setdefault(other, []).append(wanted)
@@ -834,8 +945,15 @@ def read_dotnet_project(files: ProjectFiles) -> DotnetProject | None:
     documents: dict[Path, Any] = {}
     paths = [p for p in files.named("dotnet project") if p.is_relative_to(root)]
     found = DotnetProject(path=_main_file(root, paths))
-    for path in paths:
+    # Tests are read only when a project that ships refers to them.
+    waiting = {} if files.include_tests else {
+        n: p for p in paths if _named_test(p, root) and not (p.parent / "packages.config").is_file()
+        for n in (Path(os.path.normpath(p)),)
+    }  # fmt: skip
+    queue = [p for p in paths if Path(os.path.normpath(p)) not in waiting]
+    for path in queue:
         targets = _targets(Path(os.path.normpath(path)), root, documents)
+        queue += [p for t in targets for r, _ in t.projects if (p := waiting.pop(r, None))]
         if path.parent in locked:
             targets = [replace(t, test=True) for t in targets]  # its lockfile says it better, but others may need it
         elif files.include_tests:

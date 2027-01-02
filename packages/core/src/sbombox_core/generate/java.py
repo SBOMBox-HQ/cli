@@ -18,6 +18,7 @@ marked optional, as whoever runs the software brings them.
 from __future__ import annotations
 
 import re
+import tomllib
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -38,10 +39,11 @@ from sbombox_core.generate.lockfiles import (
     _str,
     _toml,
 )
-from sbombox_core.generate.poms import Dependency, Key, Pom, PomReader, _child, _parse
+from sbombox_core.generate.poms import Dependency, Key, Pom, PomReader, _child, _Filler, _parse
 from sbombox_core.generate.python import _read_text
 from sbombox_core.generate.ranges import RANGE, admits, gradle_order, is_range, maven_order
 from sbombox_core.generate.scala import JVM_BUILDS, read_jvm_project
+from sbombox_core.util.substitute import substitute
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping
@@ -54,6 +56,10 @@ _MAX_PACKAGES = 20_000
 _MAX_ROUNDS = 100
 #: Most builds read in one repository.
 _MAX_BUILDS = 200
+#: Scripts taken in one from within another.
+_MAX_APPLIED = 6
+#: How many characters writing out the loops of a script may add.
+_MAX_UNROLLED = 1_000_000
 _SHIPPED = {"compile": 3, "runtime": 2, "provided": 1, "system": 1}
 
 
@@ -69,6 +75,16 @@ class JavaProject:
     unread: int = 0
     #: Packages that are used, in a version that could not be told.
     unresolved: set[Key] = field(default_factory=set)
+    #: The modules of a Gradle build, in the form of :func:`_folded`, and those among them that are not part of the software.
+    known: set[str] = field(default_factory=set)
+    left_out: set[str] = field(default_factory=set)
+
+    def leaves_out(self, path: str, folder: str) -> bool:
+        """Whether a project of its Gradle build, such as ``:app``, only tests, measures or shows the others."""
+        names = {_folded(path), _folded(folder)}
+        if names & self.known:
+            return bool(names & self.left_out)
+        return _only_tries(path, "", publishes=False, others_publish=False)
 
     def development(self) -> set[tuple[str, str, str]]:
         """What the modules declare for their tests and for annotation processing, where the version is stated."""
@@ -89,6 +105,7 @@ class JavaProject:
         nearest = self.tool in ("maven", "leiningen")
         found: dict[tuple[str, str, str], set[tuple[str, str, str]]] = {}
         for module in self.modules:
+            module = replace(module, managed=module.managed_in_tests or module.managed)
             tests = [replace(d, scope="test") for d in module.development if d.scope != _PROCESSOR]
             processors = [replace(d, scope="test") for d in module.development if d.scope == _PROCESSOR]
             # Annotation processors have a class path of their own.
@@ -104,10 +121,10 @@ class JavaProject:
                     if key in seen or key in shipped or key not in resolution.versions:
                         continue
                     seen.add(key)
-                    needed = found.setdefault((*key, resolution.versions[key]), set())
+                    needed = found.setdefault((*_plain(key), resolution.versions[key]), set())
                     for target in resolution.edges.get(key, ()):
                         if target in resolution.versions:
-                            needed.add((*target, resolution.versions[target]))
+                            needed.add((*_plain(target), resolution.versions[target]))
                             waiting.append(target)
             if len(found) > _MAX_PACKAGES:
                 break
@@ -118,10 +135,15 @@ class JavaProject:
         lock = Lockfile(path=self.path, type="maven", graph=True, direct=[])
         own = {(m.group, m.name) for m in self.modules}
         found: dict[tuple[str, str, str], LockedPackage] = {}
-        for module in self.modules:
-            resolution = _Resolution(module, reader, pool, own, nearest=self.tool in ("maven", "leiningen"))
+        nearest = self.tool in ("maven", "leiningen")
+        with ThreadPoolExecutor(_MODULES) as together:  # each waits for the network, one level of packages at a time
+            resolutions = together.map(lambda module: _Resolution(module, reader, pool, own, nearest=nearest), self.modules)
+            # Taken in the order of the modules, so the result is the same in every run.
+            read = list(resolutions)
+        for resolution in read:
             for key, scope in resolution.shipped().items():
-                version = resolution.versions[key]
+                version, slot = resolution.versions[key], key
+                key = _plain(slot)
                 package = found.get((*key, version))
                 if package is None:
                     package = LockedPackage(type="maven", namespace=key[0], name=key[1], version=version)
@@ -132,25 +154,39 @@ class JavaProject:
                 elif _SHIPPED[scope] > _SHIPPED[package.properties[SCOPE]]:
                     package.properties[SCOPE] = scope
                 known = set(package.requires)
-                for target in resolution.edges.get(key, ()):
-                    edge = (f"{target[0]}:{target[1]}", resolution.versions.get(target))
-                    if target in resolution.kept and edge not in known:
+                for target in resolution.edges.get(slot, ()):
+                    edge = (":".join(_plain(target)), resolution.versions.get(target))
+                    if target in resolution.kept and edge not in known and (_plain(target) != key or edge[1] != version):
+                        known.add(edge)
                         package.requires.append(edge)
             assert lock.direct is not None
             for key in resolution.direct:
                 if (
                     key in resolution.kept
-                    and (d := (f"{key[0]}:{key[1]}", resolution.versions[key])) not in lock.direct
+                    and (d := (":".join(_plain(key)), resolution.versions[key])) not in lock.direct
                 ):
                     lock.direct.append(d)
-            self.unresolved |= resolution.unknown
+            self.unresolved |= set(map(_plain, resolution.unknown))
             if len(found) > _MAX_PACKAGES:
                 break
         lock.packages = list(found.values())
-        self.unresolved -= {(group, name) for group, name, _ in found}
+        self.unresolved -= {*((group, name) for group, name, _ in found), _KOTLIN_DSL}
         return lock
 
 
+def _slot(dependency: Dependency) -> Key:
+    """What Maven keeps one version of: the file with a classifier, ``epoll:linux-x86_64``, can be of another version than the plain one."""
+    return dependency.key if not dependency.classifier else (dependency.group, f"{dependency.name}\0{dependency.classifier}")
+
+
+def _plain(slot: Key) -> Key:
+    return slot[0], slot[1].partition("\0")[0]
+
+
+#: Modules looked into at once.
+_MODULES = 12
+#: What the build's own plugins are written with. Gradle itself says which version, so no file does.
+_KOTLIN_DSL = ("org.gradle.kotlin.kotlin-dsl", "org.gradle.kotlin.kotlin-dsl.gradle.plugin")
 #: Scope of what runs while the code is compiled.
 _PROCESSOR = "processor"
 #: Package property that says how much of the software needs it: ``compile``, ``runtime`` or ``provided``.
@@ -171,6 +207,8 @@ class _Resolution:
         self._reader = reader
         self._pool = pool
         self._scopes: dict[tuple[Key, Key], str] = {}
+        #: Maven: what the module itself names. The scope it says there counts, whatever else needs the package.
+        self._stated = {d.key for d in module.dependencies if d.managed_key[2:] == ("jar", "")} if nearest else set()
         #: What each package was asked for as, in the order met.
         self._asked: dict[Key, list[str]] = {}
         #: Versions that meet every range, where the one met first did not.
@@ -198,7 +236,7 @@ class _Resolution:
                 if not is_range(wanted):
                     better = wanted if all(admits(r, wanted, maven_order) for r in ranges) else None
                 else:
-                    better = self._reader.newest(ranges, key, maven_order)
+                    better = self._reader.newest(ranges, _plain(key), maven_order)
                 if better:
                     break
             self._settled[key] = better
@@ -210,87 +248,92 @@ class _Resolution:
 
         def read(item: tuple[Key, str]) -> Pom | None:
             (group, name), version = item
-            return self._reader.pom(group, name, version)
+            pom = self._reader.pom(group, name, version)
+            return self._reader.for_gradle(pom, self._module.platforms) if pom is not None else None
 
         return list(self._pool.map(read, wanted))
 
     def _nearest(self) -> None:
-        """Maven: level by level, the first version met is the one used."""
-        managed = {(k[0], k[1]): d for k, d in reversed(self._module.managed.items()) if k[2:] == ("jar", "")}
-        level: list[tuple[Key, str, frozenset[Key]]] = []
+        """Maven: level by level, the first version met is the one used.
+
+        A module of the project takes a level as any package does, though it is
+        not listed: what it needs is as far away as what a package there needs.
+        """
+        managed = self._module.managed
+        # Key, version and exclusions, and of a module of the project the scope that it is needed in.
+        level: list[tuple[Key, str, frozenset[Key], str | None]] = []
+        modules: dict[Key, int] = {}
         for dependency in self._module.dependencies:
+            if (rule := managed.get(dependency.managed_key)) is not None:
+                # Maven adds those of the managed one when it resolves, not when it reads the POM.
+                dependency = replace(dependency, exclusions=dependency.exclusions | rule.exclusions)
             if dependency.key in self._own and dependency.key != (self._module.group, self._module.name):
-                level += self._through_module(dependency, managed)
+                level += self._through_module(dependency, dependency.exclusions, modules)
             else:
-                level += self._meet(None, dependency, dependency.exclusions, dependency.version)
+                level += self._meet(None, dependency, dependency.exclusions, dependency.version, stated=True)
         while level and len(self.versions) < _MAX_PACKAGES:
-            following: list[tuple[Key, str, frozenset[Key]]] = []
-            for (key, _, excluded), pom in zip(level, self._poms((k, v) for k, v, _ in level), strict=True):
-                pom = self._relocation(key, pom)
+            following: list[tuple[Key, str, frozenset[Key], str | None]] = []
+            for (key, _, excluded, through), pom in zip(level, self._poms((_plain(k), v) for k, v, *_ in level), strict=True):
+                if through is None:
+                    pom = self._relocation(key, pom)
                 for dependency in pom.dependencies if pom is not None else ():
-                    if not _follows(dependency) or _excluded(dependency.key, excluded):
+                    if not _follows(dependency) or dependency.scope in ("test", "provided") or _excluded(dependency.key, excluded):
                         continue
-                    rule = managed.get(dependency.key)
+                    rule = managed.get(dependency.managed_key)
                     if rule is not None:
-                        dependency = replace(
-                            dependency, version=rule.version or dependency.version, scope=rule.scope or dependency.scope
-                        )
+                        version, scope = rule.version or dependency.version, rule.scope or dependency.scope
+                        if (version, scope) != (dependency.version, dependency.scope):
+                            dependency = replace(dependency, version=version, scope=scope)
                         excluded_below = excluded | dependency.exclusions | rule.exclusions
                     else:
                         excluded_below = excluded | dependency.exclusions
                     if dependency.scope in ("test", "provided", "system"):
                         continue
-                    following += self._meet(key, dependency, excluded_below, dependency.version)
+                    if through is None:
+                        following += self._meet(key, dependency, excluded_below, dependency.version)
+                        continue
+                    if through in ("test", "provided", "runtime"):
+                        dependency = replace(dependency, scope=through)
+                    if dependency.key in self._own:
+                        following += self._through_module(dependency, excluded_below, modules)
+                    else:
+                        following += self._meet(None, dependency, excluded_below, dependency.version)
             level = following
 
-    def _through_module(self, dependency: Dependency, managed: dict[Key, Dependency]) -> list[Any]:
-        """Another module of the project brings its own packages; it is not one itself."""
-        found: list[Any] = []
-        waiting, seen = deque([dependency]), {dependency.key}
-        while waiting:
-            module = waiting.popleft()
-            pom = self._reader.pom(*module.key, module.version or self._module.version)
-            for inner in pom.dependencies if pom is not None else ():
-                if (
-                    not _follows(inner)
-                    or inner.scope in ("test", "provided")
-                    or _excluded(inner.key, module.exclusions)
-                ):
-                    continue
-                if inner.key in self._own:
-                    if inner.key not in seen:
-                        seen.add(inner.key)
-                        waiting.append(inner)
-                    continue
-                rule = managed.get(inner.key)
-                version = rule.version if rule is not None and rule.version else inner.version
-                scope = "runtime" if module.scope == "runtime" else inner.scope
-                if module.scope in ("test", "provided"):
-                    scope = module.scope
-                found += self._meet(None, replace(inner, scope=scope), inner.exclusions | module.exclusions, version)
-        return found
+    def _through_module(self, dependency: Dependency, excluded: frozenset[Key], modules: dict[Key, int]) -> list[Any]:
+        """Another module of the project, to look into unless that was done for as wide a scope."""
+        key, scope = dependency.key, dependency.scope or "compile"
+        width = _SHIPPED.get(scope, 0)
+        if key in modules and (modules[key] >= width or key in self._stated):
+            return []
+        modules[key] = width
+        return [(key, dependency.version or self._module.version, excluded, scope)]
 
     def _meet(
-        self, source: Key | None, dependency: Dependency, excluded: frozenset[Key], version: str | None
-    ) -> list[tuple[Key, str, frozenset[Key]]]:
-        """Record that ``source`` needs ``dependency``; returns it when it is new, to look into."""
-        key = dependency.key
-        if key in self._own:
+        self, source: Key | None, dependency: Dependency, excluded: frozenset[Key], version: str | None, *, stated: bool = False
+    ) -> list[tuple[Key, str, frozenset[Key], str | None]]:
+        """Record that ``source`` needs ``dependency``; returns it when it is new, to look into.
+
+        Without a ``source`` it is the module that does, or, unless it is ``stated`` there, another module that this one needs.
+        """
+        key = _slot(dependency)
+        if dependency.key in self._own:
             return []
-        self._link(source, key, dependency.scope or "compile")
+        if source is not None or stated or key not in self._stated:
+            self._link(source, key, dependency.scope or "compile")
         if version is not None:
             self._asked.setdefault(key, []).append(version)
         if key in self.versions:
             return []
         if is_range(version):
-            version = self._reader.newest([version or ""], key, maven_order)
+            version = self._reader.newest([version or ""], dependency.key, maven_order)
         version = self._settled.get(key) or version
         if version is None:
             if dependency.scope != "test":
                 self.unknown.add(key)
             return []
         self.versions[key] = version
-        return [(key, version, excluded)]
+        return [(key, version, excluded, None)]
 
     def _link(self, source: Key | None, key: Key, scope: str) -> None:
         if source is None:
@@ -348,6 +391,8 @@ class _Resolution:
                 if asked and key in aligned and key not in managed:
                     versions.append(aligned[key])
                 best = self._best(key, versions)
+                if versions and key not in managed:
+                    best = self._module.forced.get(key, best)
                 # Left out below every package that needs it, only then is it left out here.
                 left_out = [
                     d.exclusions | below.get(s, frozenset()) if s else d.exclusions for s, (d, _) in asked.items()
@@ -381,7 +426,8 @@ class _Resolution:
                 self._link(source, key, dependency.scope or "compile")
 
     def _alignment(self, pom: Pom | None) -> Iterator[tuple[Key, str]]:
-        """Jackson's modules tell Gradle, not Maven, to use the others in the version of their BOM or higher."""
+        """What a package tells Gradle, not Maven, about others. Jackson's modules want those in the version of their BOM or higher."""
+        yield from pom.constraints.items() if pom is not None else ()
         if pom is None or pom.bom is None or pom.bom[1] != "jackson-bom" or "_" in pom.name:  # not for Scala
             return
         if gradle_order(pom.version) < _ALIGNED_FROM:
@@ -412,6 +458,8 @@ class _Resolution:
                 continue
             found[key] = scope
             for target in self.edges.get(key, ()):
+                if target in self._stated:
+                    continue
                 narrow = self._scopes[key, target]
                 waiting.append((target, narrow if _SHIPPED[narrow] < _SHIPPED[scope] else scope))
         self.kept = set(found)
@@ -423,7 +471,7 @@ _ALIGNED_FROM = gradle_order("2.12.0")
 
 
 def _follows(dependency: Dependency) -> bool:
-    return not dependency.optional and dependency.type != "pom" and dependency.classifier not in ("sources", "javadoc")
+    return not dependency.optional and dependency.classifier not in ("sources", "javadoc")
 
 
 def _excluded(key: Key, exclusions: frozenset[Key]) -> bool:
@@ -440,6 +488,7 @@ def java_projects(files: ProjectFiles) -> list[Path]:
     builds = {p.parent for p in files.named(*JAVA_BUILDS, *JVM_BUILDS) if p.is_relative_to(root)}
     if root in builds:
         return [root]
+    ant = [root] if ant_poms(root) else []  # it may have modules with a build of another kind
     found: list[Path] = []
     for folder in sorted(builds, key=lambda b: (len(b.parts), b)):
         parts = folder.relative_to(root).parts
@@ -450,7 +499,28 @@ def java_projects(files: ProjectFiles) -> list[Path]:
         if ("src", "main") in pairwise(parts) or any(folder.is_relative_to(f) for f in found):
             continue
         found.append(folder)
-    return found[:_MAX_BUILDS]
+    return (ant + found)[:_MAX_BUILDS]
+
+
+def ant_poms(root: Path) -> list[Path]:
+    """The POMs from which an Ant build at ``root`` fetches its packages, or that it fills in to publish its own."""
+    if not (root / "build.xml").is_file():
+        return []
+    if fetched := sorted(root.glob(".build/*pom.xml")):
+        return fetched
+    published = [p for pattern in ("*.pom", "*/*.pom", "*/maven/*.pom") for p in root.glob(pattern) if not NOT_THE_PRODUCT.fullmatch(p.relative_to(root).parts[0])]
+    return [p for p in sorted(published) if re.search(r"<version>\s*@[\w.-]+@\s*</version>", _read_text(p, MAX_MANIFEST_BYTES) or "")]
+
+
+def _ant_properties(paths: list[Path]) -> dict[str, str]:
+    """The properties an Ant build sets itself. Ant keeps the first value."""
+    found: dict[str, str] = {}
+    documents = [d for p in paths if (d := _parse(_read_text(p, MAX_MANIFEST_BYTES))) is not None]
+    for node in (n for d in documents for n in d.iterfind(".//property")):
+        if (name := node.get("name")) and (value := node.get("value")) is not None:
+            found.setdefault(name, value)
+    fill = _Filler(found)
+    return {name: filled for name, value in found.items() if (filled := fill(value))}
 
 
 def read_java_project(
@@ -462,16 +532,57 @@ def read_java_project(
     """
     root = files.root
     if (root / "pom.xml").is_file():
-        return _read_maven(root, reader)
+        return _read_maven(root, reader, include_tests=files.include_tests)
+    if poms := ant_poms(root):
+        reader.tokens = _ant_properties([root / "build.xml", *sorted(root.glob(".build/*.xml"))])
+        return _read_maven(root, reader, poms)
     names = ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
     if any((root / n).is_file() for n in names) and not files.named("gradle.lockfile"):
         return _read_gradle(files, reader, npm or {})
     return read_jvm_project(root)
 
 
-def _read_maven(root: Path, reader: PomReader) -> JavaProject | None:
+#: Modules that only try out the others. ``test-framework`` is not one: such a module is often published itself.
+_NOT_PUBLISHED = re.compile(
+    r"(?i)(?:.*[_.-]|i|unit|integration|functional|regression)?tests?|(?:.*[_-])?(?:examples?|samples?|demos?|benchmarks?|benches|jmh)|e2e|fuzz"
+)
+
+
+#: The same for Gradle, where a build says more. ``groovy-test`` can be a library for others to test with, so one ``-test`` is not enough.
+_ONLY_TRIES = re.compile(
+    r"(?i)i?tests?|.*[_.-]tests|tests[_.-].*|(?:unit|integration|functional|regression|smoke|system|acceptance|performance|e2e|ui|android|instrumentation)[_-]?tests?"
+    r"|(?:.*[_.-])?test-?suites?(?:[_.-].*)?|(?:.*[_.-])?test-?fixtures|(?:.*[_.-])?(?:(?:micro|macro)?bench(?:es|marks?)?|jmh)(?:[_.-](?:jmh|cli))?"
+    r"|(?:.*[_-])?(?:examples?|samples?|demos?)|e2e|fuzz"
+)
+_NAMED_FOR_TESTS = re.compile(r"(?i)(?:.*[_.-])?test(?:kit|ing|s|utils?)?(?:[_.-].*)?")
+_PUBLISHES = re.compile(
+    r"(?i)\bmaven-publish\b|\bpublishing\s*\{|\bmavenPublishing\s*\{|\b(?:id\s*\(?|apply\s*\(?\s*plugin\s*[:=])\s*[\"'][\w.-]*publish[\w.-]*[\"']|`[\w.-]*publish[\w.-]*`"
+)
+#: What writes a manual. The code in such a module is there to be quoted.
+_MANUAL = re.compile(r"\bid\s*\(?\s*[\"']org\.(?:antora|asciidoctor[\w.]*)[\"']")
+
+
+def _only_tries(folder: str, script: str, *, publishes: bool, others_publish: bool) -> bool:
+    """Whether a Gradle module only tests, measures, shows or documents the others. Where that is not clear, it does not.
+
+    One for tests that is published is a library for others to test with, such as Elasticsearch's ``test/framework``.
+    """
+    parts = [p for p in re.split(r"[/:]", folder) if p]
+    if not parts:
+        return False
+    if any(_ONLY_TRIES.fullmatch(p) and not (publishes and re.search(r"(?i)test", p)) for p in parts):
+        return True
+    if re.fullmatch(r"(?i)(?:.*[_-])?docs?", parts[-1]) and _MANUAL.search(script):
+        return True
+    return others_publish and not publishes and _NAMED_FOR_TESTS.fullmatch(parts[-1]) is not None
+
+
+def _read_maven(
+    root: Path, reader: PomReader, templates: list[Path] | None = None, *, include_tests: bool = False
+) -> JavaProject | None:
+    """``templates``: the POMs an Ant build fills in for the release, which say what it needs."""
     paths: list[Path] = []
-    waiting = deque([root / "pom.xml"])
+    waiting = deque(templates or [root / "pom.xml"])
     seen: set[Path] = set()
     while waiting and len(paths) < 5000:
         path = waiting.popleft()
@@ -488,8 +599,12 @@ def _read_maven(root: Path, reader: PomReader) -> JavaProject | None:
         for module in (m.text.strip() for b in blocks for m in b.iterfind("modules/module") if m.text):
             target = path.parent / module
             waiting.append(target if target.suffix == ".xml" else target / "pom.xml")
-    modules = [pom for path in paths if (pom := reader.file(path)) is not None]
-    return JavaProject("maven", root / "pom.xml", modules) if modules else None
+    if not include_tests:  # what these bring counts when a module that ships needs them
+        shipped = [p for p in paths if not any(map(_NOT_PUBLISHED.fullmatch, p.parent.relative_to(root).parts))]
+        paths = shipped if shipped != [root / "pom.xml"] else paths
+    with ThreadPoolExecutor(_MODULES) as pool:  # parents and lists of versions are fetched
+        modules = [pom for pom in pool.map(reader.file, paths) if pom is not None]
+    return JavaProject("maven", paths[0] if templates else root / "pom.xml", modules) if modules else None
 
 
 # Gradle
@@ -499,10 +614,10 @@ _WORD = r"[\w.\[\]\"'-]+"
 #: ``implementation 'g:a:v'``, ``api(libs.x.y)``, ``runtimeOnly(platform("g:a:v"))``, ``implementation project(':x')``.
 _DECLARED = re.compile(
     rf"(?:^|;)\s*(?:add\s*\(\s*)?{_Q}?(?P<conf>[a-zA-Z]\w*){_Q}?\s*[(,\s]\s*"
-    rf"(?P<platform>(?:enforcedPlatform|platform|testFixtures|dependencies\.\w+)\s*\(?\s*)?"
+    rf"(?P<platform>(?:enforcedPlatform|platform|testFixtures|variantOf|dependencies\.\w+)\s*\(?\s*)?"
     rf"(?:{_Q}(?P<text>[^\"'\s]+(?:\s[^\"'\n]*[\])\[](?:!![\w.+-]+)?)?){_Q}"
     rf"|(?P<kotlin>kotlin)\s*\(\s*{_Q}(?P<module>[\w-]+){_Q}(?:\s*,\s*{_Q}(?P<kv>[^\"']+){_Q})?"
-    rf"|(?:project\s*\(\s*(?:path\s*[:=]\s*)?{_Q}|projects\.)(?P<project>[\w:.-]+)"
+    rf"|(?:(?:dependencies\.)?project\s*\(\s*(?:path\s*[:=]\s*)?{_Q}|projects\.)(?P<project>[\w:.-]+)"
     rf"|(?P<alias>\w+(?:\.\w+)+)"
     rf"|(?P<map>\(?\s*group\s*[:=][^\n]+)"
     rf"|(?P<list>[a-zA-Z]\w*)\s*\)?\s*$)",
@@ -519,11 +634,18 @@ _ADDED = re.compile(rf"\badd\s*\(\s*(?:{_Q}([^\"'\n]*){_Q}|(\w+))\s*,\s*")
 _ITEM = re.compile(rf"{_Q}[^\"']+{_Q}|\w+(?:\.\w+)+")
 _SPRING_BOM = "SpringBootPlugin.BOM_COORDINATES"
 _SHIPPED_CONFIGURATION = re.compile(
-    r"(?i)(?:.*(?:implementation|api|runtimeonly|compileonly|compileonlyapi)|compile|runtime)"
+    r"(?i)(?:.*(?:implementation|api|runtimeonly|compileonly|compileonlyapi|corelibrarydesugaring)|compile|runtime"
+    r"|(?:dist|bundled?|embed|shaded?|shadow|include|fatjar)(?:lib|libs|libraries|jars?|dependencies|dependency|ded)?)"  # what a package is put together from
 )
 _OTHER_CONFIGURATION = re.compile(
-    r"(?i)(?:.*test|androidtest|debug|developmentonly|kapt|ksp|annotationprocessor|benchmark|jmh).*"
+    r"(?i)(?:.*test|androidtest|debug|developmentonly|kapt|ksp|annotationprocessor|benchmark|jmh|fuzz).*"
 )
+#: The start of what only tests get: ``commonTest.dependencies {``, ``val jvmTest by getting {``, ``named("jvmTest") {``, ``testing { suites {``.
+_TEST_SET = re.compile(
+    rf"\b(?:testing|(?:val\s+)?(?:\w*Test|test)\b(?:\s+by\s+\w+(?:\s*\([^()]*\))?)?(?:\s*\.\s*(?:get\(\)|configure|dependencies))*"
+    rf"|(?:named|getByName|create|register|maybeCreate)\s*(?:<\w+>)?\(\s*{_Q}(?:\w*Test|test){_Q}\s*\)(?:\s*\.\s*(?:configure|dependencies))*)\s*\{{"
+)
+_PLAIN_CONFIGURATION = re.compile(r"\b(implementation|api|compileOnly|runtimeOnly)\b(?=\s*[(\"'\w])")
 _VARIABLE = re.compile(
     rf"(?:\b(?:def|val|var|String)\s+|\bext\.|\bextra\.|\bproject\.ext\.|^\s*)(\w[\w.]*)(?:\s*:\s*String)?\s*=\s*{_Q}([^\"'$\n]+){_Q}"
     rf"|\b(?:ext|extra)\s*\[\s*{_Q}([\w.-]+){_Q}\s*\]\s*=\s*{_Q}([^\"'\n]+){_Q}|\bset\s*\(\s*{_Q}([\w.-]+){_Q}\s*,\s*{_Q}([^\"'\n]+){_Q}\s*\)"
@@ -536,6 +658,11 @@ _PLUGIN = re.compile(
 _BOM = re.compile(rf"\bmavenBom\s*\(?\s*(?:{_Q}([^\"'\s]+){_Q}|(\w+(?:\.\w+)+))")
 _REFERENCE = re.compile(r"\$\{([^{}]+)\}|\$(\w+(?:\.[a-zA-Z_]\w*)*)")
 _SPRING_BOOT, _SPRING_MANAGEMENT = "org.springframework.boot", "io.spring.dependency-management"
+#: What a script says about an Android app or library, and about a Kotlin one that is also built for plain Java.
+_ANDROID = re.compile(r"^[ \t]*(?:android|androidTarget|androidLibrary)[ \t]*(?:\([^()\n]*\)[ \t]*)?\{|^[ \t]*androidTarget\s*\(", re.M)
+#: The Android plugins that build one. Others, such as ``com.android.lint``, serve plain Java too.
+_ANDROID_PLUGINS = {f"com.android.{p}" for p in ("application", "library", "dynamic-feature", "test", "kotlin.multiplatform.library")}
+_JVM_TARGET = re.compile(r"^[ \t]*jvm[ \t]*[({]", re.M)
 #: Plugins that add the Kotlin standard library.
 _KOTLIN = (
     "org.jetbrains.kotlin.jvm",
@@ -543,6 +670,10 @@ _KOTLIN = (
     "org.jetbrains.kotlin.multiplatform",
     "kotlin-android",
 )
+
+
+def _kotlins_own(plugin: str) -> bool:
+    return plugin.startswith("org.jetbrains.kotlin.")
 
 
 _REACT = "com.facebook.react"
@@ -574,47 +705,68 @@ def _react_native(npm: Mapping[str, str], properties: Mapping[str, str]) -> dict
     return {**found, **dict.fromkeys(_HERMES, hermes), **dict.fromkeys(_JSC)}
 
 
+#: ``configure(allprojects - project(":platform")) {``
+_ALL_BUT_SOME = r"configure\s*\(\s*(?:allprojects|subprojects)(?:\s*-\s*project\s*\([^()\n]*\))+\s*\)"
+
+
 def _read_gradle(files: ProjectFiles, reader: PomReader, npm: Mapping[str, str]) -> JavaProject | None:
     root = files.root
     project = JavaProject("gradle", root / "build.gradle")
-    scripts = [
-        (p, without_comments(_read_text(p, MAX_MANIFEST_BYTES) or ""))
-        for p in files.named("build.gradle", "build.gradle.kts")
-        if p.is_relative_to(root) and not {"buildSrc", "build-logic", "src"} & set(p.relative_to(root).parts)
-    ]
-    if not scripts:
-        return None
     settings = "\n".join(
         _read_text(p, MAX_MANIFEST_BYTES) or "" for p in files.named("settings.gradle", "settings.gradle.kts")
     )
+    paths = files.named("build.gradle", "build.gradle.kts")
+    if "buildFileName" in settings:  # spring-core/spring-core.gradle
+        paths = [*paths, *sorted(p for e in ("gradle", "gradle.kts") for p in root.glob(f"*/*.{e}") if p.name == f"{p.parent.name}.{e}")]
+    own_plugins = _OwnPlugins(files, settings)
+    scripts = [
+        (p, own_plugins.expand(_with_applied(p, root, _read_script(p))))
+        for p in paths
+        if p.is_relative_to(root) and not _of_the_build(p.relative_to(root).parts)
+    ]
+    if not scripts:
+        return None
     names = {"rootProject.name": m[1]} if (m := re.search(rf"rootProject\.name\s*=\s*{_Q}([^\"']+)", settings)) else {}
-    shared = {**_gradle_properties(root), **names}
+    versions = _version_files(root)
+    shared = {**{f"versions.{k}": v for k, v in versions.items()}, **_gradle_properties(root), **names}
     for path, text in sorted(scripts, key=lambda s: len(s[0].parts)):
         if path.parent == root:
             shared.update(_variables(text))
     for path in root.glob("gradle/*.gradle"):
         shared.update(_variables(without_comments(_read_text(path, MAX_MANIFEST_BYTES) or "")))
-    catalogs = {p.name.removesuffix(".versions.toml"): _Catalog(_toml(p)) for p in root.glob("gradle/*.versions.toml")}
+    catalogs_of = _Catalogs(root, reader, shared)
     plugins: dict[str, str] = {}
-    for _, text in scripts:
-        for name, version in _plugins(text, catalogs, shared):
+    for path, text in scripts:
+        for name, version in _plugins(text, catalogs_of(path.parent), shared):
             if version:
                 plugins.setdefault(name, version)
 
     top = next((t for p, t in scripts if p.parent == root), "")
-    for_all = "\n".join(_blocks(top, "allprojects") + _blocks(top, "subprojects")) if len(scripts) > 1 else ""
-    kotlin = next((v for n, v in plugins.items() if n in _KOTLIN), None)
-    modules: dict[str, _GradleModule] = {}
+    for_all = "\n".join(_blocks(top, "allprojects") + _blocks(top, "subprojects") + _blocks(top, _ALL_BUT_SOME)) if len(scripts) > 1 else ""
+    kotlin = next((v for wanted in (_KOTLIN.__contains__, _kotlins_own) for n, v in plugins.items() if wanted(n)), None)
+    modules = _Modules({_folded(m[1]): _folded(m[2]) for m in _PROJECT_FOLDER.finditer(without_comments(settings))})
+    #: The scripts of each module, together.
+    written: dict[str, list[str]] = {}
+    alone: dict[str, str] = {}
+    folders: dict[str, str] = {}
     lists = _lists(top)
     everywhere = [
         (path.parent.relative_to(root).as_posix().removeprefix("."), path.parent, text)
         for path, script in scripts
-        for text in [_without_projects(script)]
+        for text in [_of_tests_named(_without_projects(script))]
     ]
     everywhere += [(name, root / name.strip(":").replace(":", "/"), t) for _, s in scripts for name, t in _projects(s)]
     for folder, directory, text in everywhere:
+        catalogs = catalogs_of(directory)
         values = {**shared, **_gradle_properties(directory), **_variables(text)}
-        own = text if not folder else f"{text}\n{for_all}"
+        for name, key in _FROM_A_MAP.findall(text) if versions else ():
+            if key in versions:
+                values.setdefault(name, versions[key])
+        # What the top one says of the modules below it is not for itself.
+        own = f"{text}\n{for_all}" if folder else _without_blocks(text, "subprojects") if for_all else text
+        folders.setdefault(_folded(folder), folder)
+        written.setdefault(_folded(folder), []).append(own)
+        alone[_folded(folder)] = alone.get(_folded(folder), "") + "\n" + text
         applied = {name for name, _ in _plugins(own, catalogs, values)}
         applied |= set(re.findall(rf"apply\s*\(?\s*plugin\s*[:=]\s*{_Q}([\w.-]+)", own))
         module = modules.setdefault(
@@ -622,18 +774,52 @@ def _read_gradle(files: ProjectFiles, reader: PomReader, npm: Mapping[str, str])
         )
         module.blocks += _blocks(own, "dependencies")
         module.boms += [(m[1], m[2]) for m in _BOM.finditer(own)]
+        module.force(own)
         module.lists.update({**lists, **_lists(own)})
         for block in _blocks(own, "configurations"):
             if excluded := frozenset(_exclusions("{" + block, all_lines=True)):
                 module.dependencies.append(Dependency("*", "*", exclusions=excluded))
         if _SPRING_MANAGEMENT in applied and _SPRING_BOOT in applied:
             module.boms.insert(0, (None, _SPRING_BOM))
-        if kotlin and applied & {*_KOTLIN, "kotlin"} and module.blocks:
+        with_library = values.get("kotlin.stdlib.default.dependency", "").lower() != "false"
+        if kotlin and with_library and applied & {*_KOTLIN, "kotlin"} and module.blocks:
             module.dependencies.append(Dependency("org.jetbrains.kotlin", "kotlin-stdlib", kotlin))
+            module.stated.setdefault(("org.jetbrains.kotlin", "kotlin-stdlib"), kotlin)
+        if "org.jetbrains.kotlin.jvm" not in applied and (applied & _ANDROID_PLUGINS or _ANDROID.search(own)):
+            module.platforms_of_java = ("androidJvm", "jvm") if _JVM_TARGET.search(own) else ("androidJvm",)
+        module.kotlin = kotlin if applied & {*_KOTLIN, "kotlin"} else module.kotlin
+        module.governs = module.governs or "java-platform" in applied or bool(re.search(r"`java-platform`", own))
+    conventions = _GradleModule(shared, catalogs_of(root), reader, None, modules)
+    others = own_plugins.others()
+    extending = _extending("\n".join([*(text for _, text in scripts), *others]))
+    for module in (*modules.values(), conventions):
+        module.shipping = extending
+    for text in others:
+        conventions.blocks += _blocks(text, "dependencies")
+    if conventions.blocks:
+        conventions.load()
+        conventions.unread, conventions.projects = 0, {}
+        # Without a version it is another part of the build.
+        conventions.dependencies = [d for d in conventions.dependencies if d.version]
+        modules["the build's own plugins"] = conventions
     for module in modules.values():
         module.load()
-    replaced = _react_native(npm, shared)
     for module in modules.values():
+        module.follow([m for m in modules.values() if m.governs and m is not module])
+    replaced = _react_native(npm, shared)
+    texts = {name: "\n".join(of) for name, of in written.items()}
+    publish = {name for name, script in alone.items() if _PUBLISHES.search(script)}
+    # Where the modules say themselves that they are published, one that does not is not. Others leave it to a plugin or to another script.
+    plain = {n for n in texts if n and not _NAMED_FOR_TESTS.fullmatch(re.split(r"[/:]", folders[n])[-1]) and not any(map(_ONLY_TRIES.fullmatch, re.split(r"[/:]", folders[n])))}
+    others_publish = len(plain) > 1 and 2 * len(plain & publish) >= len(plain)
+    # What these bring counts when a module that ships needs them.
+    tries = {n for n, text in texts.items() if not files.include_tests and _only_tries(folders[n], text, publishes=n in publish, others_publish=others_publish)}
+    if not any(modules[n].dependencies or modules[n].projects for n in modules.keys() - tries):
+        tries = set()
+    project.known, project.left_out = set(modules), tries
+    for name, module in modules.items():
+        if name in tries:
+            continue
         project.unread += module.unread
         project.modules.append(
             Pom(
@@ -641,16 +827,29 @@ def _read_gradle(files: ProjectFiles, reader: PomReader, npm: Mapping[str, str])
                 name="",
                 version="",
                 dependencies=module.everything(),
-                managed=module.managed,
+                managed=module.managed_with(module.stated),
+                managed_in_tests=module.managed_with(module.stated, module.stated_in_tests),
+                platforms=module.platforms_of_java,
                 constraints=module.platforms,
+                forced=module.forced,
                 development=module.development,
                 replaced=replaced,
             )  # fmt: skip
         )
-    return project if any(m.dependencies for m in project.modules) else None
+    return project if project.unread or any(m.dependencies for m in project.modules) else None
 
 
 _PROJECT = re.compile(rf"^[ \t]*project\s*\(\s*{_Q}(:[\w:.-]+){_Q}\s*\)\s*\{{", re.M)
+
+
+#: ``resolutionStrategy.force "g:a:1", "g:b:1"``, ``force(libs.a)``, ``force = ["g:a:1"]``.
+_FORCED = re.compile(rf"\bforce\s*(?:\(|=\s*\[|\[)?\s*((?:{_Q}[^\"'\s:]+:[^\"'\s]+{_Q}|\w+(?:\.\w+)+)(?:\s*,\s*(?:{_Q}[^\"'\s:]+:[^\"'\s]+{_Q}|\w+(?:\.\w+)+))*)")
+#: ``project(":app").projectDir = file("apps/main")``, ``new File(rootDir, "apps/main")``, ``file("$rootDir/apps/main")``.
+_PROJECT_FOLDER = re.compile(
+    rf"\bproject\s*\(\s*{_Q}(:[\w:.-]+){_Q}\s*\)\s*\.\s*(?:projectDir\s*=|setProjectDir\s*\()\s*(?:new\s+)?(?:\w+\.)*[fF]ile\s*\(\s*(?:[\w.]+\s*,\s*)?"
+    rf"{_Q}(?:\$\{{?(?:rootDir|settingsDir|rootProject\.projectDir)\}}?/|\./)?([^\"'$]+){_Q}"
+)
+_FORCED_ITEM = re.compile(rf"{_Q}([^\"']+){_Q}|(\w+(?:\.\w+)+)")
 
 
 def _projects(text: str) -> Iterator[tuple[str, str]]:
@@ -668,6 +867,19 @@ def _without_projects(text: str) -> str:
     return "".join([*kept, text[start:]])
 
 
+def _of_tests_named(text: str) -> str:
+    """The configurations in a source set or suite of tests under the names that they have elsewhere: ``testImplementation``."""
+    kept, start = [], 0
+    for m in _TEST_SET.finditer(text):
+        if m.start() < start:
+            continue
+        end = _closing(text, m.end())
+        inside = _PLAIN_CONFIGURATION.sub(lambda c: f"test{c[1][0].upper()}{c[1][1:]}", text[m.end() : end])
+        kept += [text[start : m.end()], inside]
+        start = end
+    return "".join([*kept, text[start:]])
+
+
 def _lists(text: str) -> dict[str, list[str]]:
     """``def logging = [libs.slf4j, "g:a:1"]``, which a configuration can be given as a whole."""
     return {
@@ -682,6 +894,17 @@ def _folded(path: str) -> str:
     return re.sub(r"[^a-z0-9]", "", path.lower())
 
 
+class _Modules(dict[str, "_GradleModule"]):
+    """The modules by their folder. Others may refer to one by a name that it has in ``settings.gradle`` only."""
+
+    def __init__(self, folders: dict[str, str]) -> None:
+        super().__init__()
+        self._folders = folders
+
+    def called(self, name: str) -> _GradleModule | None:
+        return self.get(self._folders.get(name, name))
+
+
 class _GradleModule:
     """The dependencies one build script declares."""
 
@@ -691,10 +914,14 @@ class _GradleModule:
         catalogs: dict[str, _Catalog],
         reader: PomReader,
         spring_boot: str | None,
-        modules: dict[str, _GradleModule],
+        modules: _Modules,
     ) -> None:
         self.blocks: list[str] = []
         self.lists: dict[str, list[str]] = {}
+        #: The version of the Kotlin plugin, which its own libraries follow.
+        self.kotlin: str | None = None
+        #: Configurations of the build's own that ship, with the scope.
+        self.shipping: dict[str, str] = {}
         #: The BOMs it imports, as text or as a name in a version catalog.
         self.boms: list[tuple[str | None, str | None]] = []
         #: Other modules it needs, with the scope.
@@ -702,13 +929,24 @@ class _GradleModule:
         self._spring_boot = spring_boot
         self._modules = modules
         self._loaded = False
+        #: Whether it only lists versions, for the other modules to follow.
+        self.governs = False
         self.dependencies: list[Dependency] = []
         #: What only tests and annotation processors need.
         self.development: list[Dependency] = []
         self.managed: dict[Any, Dependency] = {}
+        #: Those of an enforced platform, which win over what the module itself says.
+        self.enforced: set[Key] = set()
+        #: The versions written next to a package, for what ships and for tests.
+        self.stated: dict[Key, str] = {}
+        self.stated_in_tests: dict[Key, str] = {}
+        #: The kinds of Java it is built for.
+        self.platforms_of_java: tuple[str, ...] = ("jvm",)
         self.unread = 0
         #: Versions that platforms and constraints ask for.
         self.platforms: dict[Key, str] = {}
+        #: ``resolutionStrategy.force``: the version to use, whatever is asked for.
+        self.forced: dict[Key, str] = {}
         self._values = values
         self._catalogs = catalogs
         self._reader = reader
@@ -729,13 +967,25 @@ class _GradleModule:
         self.dependencies = [self._managed(d) for d in self.dependencies]
         self.development = [self._managed(d) for d in self.development]
 
+    def follow(self, platforms: list[_GradleModule]) -> None:
+        """Take versions that it leaves out from the project's own platforms: the build's plugins apply them."""
+        missing = {d.key for d in (*self.dependencies, *self.development) if d.version is None and d.name != "*"}
+        for platform in platforms:
+            for key in missing & platform.platforms.keys() - self.managed_keys():
+                self._constrain(key, platform.platforms[key])
+        self.dependencies = [self._managed(d) for d in self.dependencies]
+        self.development = [self._managed(d) for d in self.development]
+
+    def managed_keys(self) -> set[Key]:
+        return {(k[0], k[1]) for k in self.managed} | self.platforms.keys()
+
     def everything(self) -> list[Dependency]:
         """What it declares and what the modules it needs declare, as one project."""
         found = list(self.dependencies)
         waiting, seen = list(self.projects.items()), {id(self)}
         while waiting:
             name, scope = waiting.pop()
-            module = self._modules.get(name)
+            module = self._modules.called(name)
             if module is None or id(module) in seen:
                 continue
             seen.add(id(module))
@@ -747,7 +997,23 @@ class _GradleModule:
             waiting += [(n, s if scope == "compile" else scope) for n, s in module.projects.items() if s != "provided"]
         return found
 
-    def include(self, bom: Dependency) -> None:
+    def managed_with(self, *stated: dict[Key, str]) -> dict[Any, Dependency]:
+        """The versions that count wherever a package is asked for.
+
+        For Spring's plugin, one written next to a package in this module comes before that of the BOM.
+        """
+        own = {key: version for one in stated for key, version in one.items() if key not in self.enforced}
+        found = {k: replace(d, version=own[d.key]) if d.key in own else d for k, d in self.managed.items()}
+        if self.boms:  # one that the BOM does not have, too
+            known = {d.key for d in self.managed.values()}
+            found |= {(*key, "jar", ""): Dependency(*key, version) for key, version in own.items() if key not in known and not is_range(version)}
+        return found
+
+    def _state(self, dependency: Dependency, stated: dict[Key, str]) -> None:
+        if dependency.version:
+            stated[dependency.key] = max(dependency.version, stated.get(dependency.key, dependency.version), key=gradle_order)
+
+    def include(self, bom: Dependency, *, enforced: bool = False) -> None:
         """Take the versions a BOM lists, as the dependency management plugin does: over any other."""
         pom = self._reader.pom(bom.group, bom.name, bom.version) if bom.version else None
         if pom is None:
@@ -756,6 +1022,8 @@ class _GradleModule:
         for key, entry in pom.managed.items():
             override = self._overridden(pom, entry)
             self.managed[key] = replace(entry, version=override or entry.version)
+            if enforced:
+                self.enforced.add(entry.key)
 
     def _overridden(self, pom: Pom, entry: Dependency) -> str | None:
         """Spring lets a project set a property such as ``jackson.version`` to change what its BOM says."""
@@ -781,16 +1049,19 @@ class _GradleModule:
         block = _ADDED.sub(lambda m: self._configuration(m, block), block)
         for m in _DECLARED.finditer(block):
             configuration = m["conf"]
+            if scope := self.shipping.get(configuration):
+                configuration = {"provided": "compileOnly", "runtime": "runtimeOnly"}.get(scope, "implementation")
             if _OTHER_CONFIGURATION.fullmatch(configuration) and not constraint:
                 self._for_development(m)
-            if _OTHER_CONFIGURATION.fullmatch(configuration) or not _SHIPPED_CONFIGURATION.fullmatch(configuration):
+            governs = m["platform"] is not None and "latform" in m["platform"]  # from whichever configuration all others take in
+            if _OTHER_CONFIGURATION.fullmatch(configuration) or not _SHIPPED_CONFIGURATION.fullmatch(configuration) and not governs:
                 continue
             if m["platform"] and m["platform"].startswith("testFixtures"):
                 continue
             if m["kotlin"]:
-                self.dependencies.append(
-                    self._managed(Dependency("org.jetbrains.kotlin", f"kotlin-{m['module']}", m["kv"]))
-                )
+                found = Dependency("org.jetbrains.kotlin", f"kotlin-{m['module']}", m["kv"])
+                self._state(found, self.stated)
+                self.dependencies.append(self._managed(found))
                 continue
             text = m["text"]
             if m["map"]:
@@ -798,7 +1069,7 @@ class _GradleModule:
                 text = ":".join(p for p in (parts.get("group"), parts.get("name"), parts.get("version")) if p)
             if m["project"]:
                 name = _folded(m["project"])
-                other = self._modules.get(name)
+                other = self._modules.called(name)
                 if m["platform"] and other is not None:  # a java-platform module of the project
                     other.load()
                     for key, version in other.platforms.items():
@@ -813,7 +1084,7 @@ class _GradleModule:
             if m["platform"] and "latform" in m["platform"]:
                 if m["platform"].startswith("enforced"):
                     for bom in self.read(text, m["alias"]):
-                        self.include(bom)
+                        self.include(bom, enforced=True)
                 else:
                     self._platform(text, m["alias"])
                 continue
@@ -834,6 +1105,7 @@ class _GradleModule:
                     entries = [(value, None)]
                 self.unread += not entries
             for found in (d for entry in entries for d in self.read(*entry)):
+                self._state(found, self.stated)
                 self.dependencies.append(replace(self._managed(found), scope=scope, exclusions=excluded))
 
     def _configuration(self, m: re.Match[str], block: str) -> str:
@@ -848,6 +1120,18 @@ class _GradleModule:
         name = re.sub(r"\$\{[^}]*\}|\$\w+", "x", name or "")
         return f"\n{name}(" if re.fullmatch(r"[a-zA-Z]\w*", name) else m[0]
 
+    def force(self, text: str) -> None:
+        """Note the versions that ``resolutionStrategy.force`` names."""
+        unread = self.unread
+        for named in _FORCED.finditer(text):
+            for stated, alias in _FORCED_ITEM.findall(named[1]):
+                if alias and alias.split(".")[0] not in self._catalogs:
+                    continue
+                for found in self.read(stated or None, alias or None):
+                    if found.version and not is_range(found.version) and "$" not in found.version:
+                        self.forced[found.key] = found.version
+        self.unread = unread
+
     def _for_development(self, m: re.Match[str]) -> None:
         if m["platform"] or m["project"] or m["map"] or m["list"]:
             return
@@ -856,12 +1140,16 @@ class _GradleModule:
             self.development.append(Dependency("org.jetbrains.kotlin", f"kotlin-{m['module']}", m["kv"], scope=scope))
         elif not m["alias"] or m["alias"].split(".")[0] in self._catalogs:
             unread = self.unread
-            self.development += [replace(d, scope=scope) for d in self.read(m["text"], m["alias"])]
+            for found in self.read(m["text"], m["alias"]):
+                self._state(found, self.stated_in_tests)
+                self.development.append(replace(found, scope=scope))
             self.unread = unread
 
     def _managed(self, dependency: Dependency) -> Dependency:
         if dependency.version is None and (version := self.platforms.get(dependency.key)):
             return replace(dependency, version=version)
+        if dependency.version is None and self.kotlin and dependency.group == "org.jetbrains.kotlin" and dependency.name.startswith("kotlin-"):
+            return replace(dependency, version=self.kotlin)
         return dependency
 
     def read(self, text: str | None, alias: str | None) -> Iterator[Dependency]:
@@ -885,6 +1173,75 @@ class _GradleModule:
             self.unread += 1
             return
         yield Dependency(parts[0], parts[1], _version(parts[2]) if len(parts) > 2 else None)
+
+
+class _Catalogs:
+    """The version catalogs that a build script may use: those of the nearest build around it, then those of the builds above."""
+
+    def __init__(self, root: Path, reader: PomReader, values: dict[str, str]) -> None:
+        self._root = root
+        self._reader = reader
+        self._values = values
+        self._known: dict[Path, dict[str, _Catalog]] = {}
+
+    def __call__(self, folder: Path) -> dict[str, _Catalog]:
+        if folder not in self._known:
+            above = self(folder.parent) if folder != self._root and folder.is_relative_to(self._root) else {}
+            self._known[folder] = {**above, **self._in(folder)}
+        return self._known[folder]
+
+    def _in(self, folder: Path) -> dict[str, _Catalog]:
+        found = {p.name.removesuffix(".versions.toml"): _Catalog(_toml(p)) for p in sorted(folder.glob("gradle/*.versions.toml"))}
+        for name in ("settings.gradle", "settings.gradle.kts"):
+            settings = without_comments(_read_text(folder / name, MAX_MANIFEST_BYTES) or "")
+            for alias in _MICRONAUT_CATALOG.findall(settings):
+                for bom in found["libs"].libraries(_dotted(alias)) if "libs" in found else []:
+                    short = re.sub(r"^micronaut-|-bom$", "", bom.name)
+                    self._published(found, "mn" + "".join(w.capitalize() for w in short.split("-")), bom)
+            for block in _blocks(settings, "versionCatalogs"):
+                for start in re.finditer(rf"(?:\b(?:create|register|maybeCreate|named)\s*\(\s*{_Q}(\w+){_Q}\s*\)|^[ \t]*(\w+))\s*\{{", block, re.M):
+                    body = block[start.end() : _closing(block, start.end())]
+                    if file := re.search(rf"\bfrom\s*\(?\s*(?:\w+\.)*files?\s*\(\s*{_Q}([^\"'$]+)", body):
+                        path = (folder / file[1]).resolve()
+                        if path.is_relative_to(self._root.resolve()):
+                            found[start[1] or start[2]] = _Catalog(_toml(path))
+                    elif package := re.search(rf"\bfrom\s*\(?\s*{_Q}([\w.-]+):([\w.-]+):([^\"'\s]+){_Q}", body):
+                        version = _fill(package[3], self._values, found)
+                        self._published(found, start[1] or start[2], Dependency(package[1], package[2], version))
+                    elif data := _stated_catalog(body):
+                        found[start[1] or start[2]] = _Catalog(data)
+        return found
+
+
+    def _published(self, found: dict[str, _Catalog], name: str, package: Dependency) -> None:
+        """Take the catalog that is a package of its own, as Micronaut's are."""
+        if package.version and (text := self._reader.catalog(package.group, package.name, package.version)):
+            try:
+                found.setdefault(name, _Catalog(tomllib.loads(text)))
+            except tomllib.TOMLDecodeError:
+                return
+
+
+#: ``importMicronautCatalog("boms-micronaut-sourcegen")``, of Micronaut's own build plugin: by the name that ``libs`` has for it.
+_MICRONAUT_CATALOG = re.compile(rf"\bimportMicronautCatalog\s*\(\s*{_Q}([\w.-]+){_Q}\s*\)")
+
+
+def _stated_catalog(body: str) -> dict[str, Any]:
+    """A catalog written out in ``settings.gradle``, as the file would have it."""
+    q = rf"\s*{_Q}([^\"']+){_Q}\s*"
+    versions = {m[1]: m[2] for m in re.finditer(rf"\bversion\s*\(?{q},{q}\)?", body)}
+    libraries: dict[str, Any] = {m[1]: m[2] for m in re.finditer(rf"\blibrary\s*\(?{q},{q}(?!\s*,)\)?", body)}
+    plugins: dict[str, Any] = {}
+    for kind, given in (("library", rf"{q},{q},{q}"), ("plugin", rf"{q},{q}")):
+        for m in re.finditer(rf"\b{kind}\s*\(?{given}\)?\s*\.\s*(versionRef|version)\s*\(?{q}", body):
+            *names, how, version = m.groups()
+            stated = {"ref": version} if how == "versionRef" else version
+            if kind == "library":
+                libraries[names[0]] = {"group": names[1], "name": names[2], "version": stated}
+            else:
+                plugins[names[0]] = {"id": names[1], "version": stated}
+    bundles = {m[1]: re.findall(rf"{_Q}([^\"']+){_Q}", m[2]) for m in re.finditer(rf"\bbundle\s*\(?{q},\s*(?:listOf\s*\(|\[)([^)\]]*)", body)}
+    return {"versions": versions, "libraries": libraries, "bundles": bundles, "plugins": plugins} if libraries or plugins else {}
 
 
 class _Catalog:
@@ -957,7 +1314,7 @@ def _fill(text: str, values: dict[str, str], catalogs: dict[str, _Catalog]) -> s
             return found or m[0]
         return values.get(name, m[0])
 
-    return _REFERENCE.sub(value, _REFERENCE.sub(value, text))
+    return substitute(_REFERENCE, value, substitute(_REFERENCE, value, text))
 
 
 def _variables(text: str) -> dict[str, str]:
@@ -975,6 +1332,189 @@ def _variables(text: str) -> dict[str, str]:
     for name, body in re.findall(r"\b(\w+)\s*\+?=\s*\[([^\[\]]{1,20000})\]", text):
         for key, value in re.findall(rf"{_Q}?([\w-]+){_Q}?\s*:\s*{_Q}([^\"']+){_Q}", body):
             found.setdefault(f"{name}.{key}", value)
+    return found
+
+
+#: ``String jackson = versionMap['jackson']``
+_FROM_A_MAP = re.compile(rf"\b(\w+)\s*=\s*\w+\[\s*{_Q}([\w.-]+){_Q}\s*\]\s*$", re.M)
+#: ``fun DependencyConstraintHandlerScope.apiv(notation: String, versionProp: String = ...) = "api"(notation + ":" + versionProp.v)``
+_HELPER = re.compile(
+    rf"\bfun\s+[\w.]+\.(\w+)\s*\(\s*(\w+)\s*:\s*String\s*,\s*(\w+)\s*:\s*String\s*=[^=]*?\)\s*=\s*{_Q}(\w+){_Q}\(\s*\2\s*\+\s*{_Q}:{_Q}\s*\+\s*\3\.v\s*\)"
+)
+
+
+def _of_the_build(parts: tuple[str, ...]) -> bool:
+    """Whether a script builds the build, or is among the sources of a module."""
+    return bool({"buildSrc", "build-logic"} & set(parts)) or any(
+        a == "src" and (b in ("main", "test", "resources") or b.endswith("Test")) for a, b in pairwise(parts)
+    )
+
+
+def _read_script(path: Path) -> str:
+    text = _without_helpers(without_comments(_read_text(path, MAX_MANIFEST_BYTES) or ""))
+    return _CATALOG_CALL.sub(lambda m: "libs." + re.sub(r"[-_]", ".", m[1]), text)
+
+
+#: ``apply from: "$rootDir/gradle/common.gradle"``, ``apply(from = file("../common.gradle.kts"))``.
+_APPLIED = re.compile(rf"\bapply\s*\(?\s*from\s*[:=]\s*(?:(rootProject\s*\.\s*)?(?:\w+\.)*file\s*\(\s*)?{_Q}([^\"'\n]+){_Q}")
+_ROOT = re.compile(r"^\$\{?(?:rootDir|(?:project\.)?rootDir|rootProject\.(?:projectDir|rootDir)|rootProject\.layout\.projectDirectory)\}?/")
+_HERE = re.compile(r"^\$\{?(?:projectDir|project\.projectDir)\}?/")
+
+
+def _with_applied(path: Path, root: Path, text: str, seen: frozenset[Path] = frozenset()) -> str:
+    """A script with those of the project that it takes in, which declare dependencies for it."""
+    parts = [text]
+    for from_root, name in _APPLIED.findall(text) if len(seen) < _MAX_APPLIED else ():
+        values = _variables(text)
+        name = substitute(_REFERENCE, lambda m: values.get(m[1] or m[2], m[0]), name)
+        folder = root if from_root or _ROOT.match(name) else path.parent
+        file = (folder / _HERE.sub("", _ROOT.sub("", name))).resolve()
+        if "$" in str(file) or ":" in name or "node_modules" in file.parts or not file.is_relative_to(root.resolve()):
+            continue
+        if file != path.resolve() and file not in seen and file.is_file():
+            parts.append(_with_applied(file, root, _read_script(file), seen | {path.resolve(), file}))
+    return "\n".join(parts)
+
+
+#: What Gradle's ANTLR plugin adds to ``api``, and what Maven calls provided by the names that Gradle builds give it.
+_NAMED = {"antlr": "compile"} | dict.fromkeys(("optional", "provided", "providedCompile", "providedRuntime", "compileOptional"), "provided")
+_EXTENDS = re.compile(rf"(?:\b(\w+)|{_Q}(\w+){_Q}\s*\))(?:\s*\.\s*get\(\))?\s*\.\s*extendsFrom\b[ \t]*\(?([^)\n;]*(?:\(\s*{_Q}\w+{_Q}[^\n;]*)?)")
+
+
+def _extending(text: str) -> dict[str, str]:
+    """The configurations of a build's own that one of those that ship takes in: ``implementation.extendsFrom(micronaut)``."""
+    links = [(m[1] or m[2], re.findall(r"[a-zA-Z]\w*", re.sub(r"\bconfigurations\b|\bgetByName\b|\bnamed\b|\bget\b", " ", m[3]))) for m in _EXTENDS.finditer(text)]
+    found = dict(_NAMED)
+    for _ in range(4):
+        for target, sources in links:
+            kind = found.get(target) or _scope_of(target)
+            for name in sources if kind else ():
+                if not (_SHIPPED_CONFIGURATION.fullmatch(name) or _OTHER_CONFIGURATION.fullmatch(name)):
+                    found[name] = max(kind, found.get(name, "provided"), key=lambda s: _SHIPPED[s])  # type: ignore[arg-type]
+    return found
+
+
+def _scope_of(configuration: str) -> str | None:
+    name = configuration.lower()
+    if _OTHER_CONFIGURATION.fullmatch(configuration):
+        return None
+    if name.endswith(("compileonly", "compileonlyapi", "compileclasspath")):
+        return "provided"
+    if name.endswith(("runtimeonly", "runtimeclasspath")) or name == "runtime":
+        return "runtime"
+    return "compile" if _SHIPPED_CONFIGURATION.fullmatch(configuration) else None
+
+
+#: ``libs.findLibrary("androidx-core").get()`` and what projects call their own function for it.
+_CATALOG_CALL = re.compile(rf"\b(?:\w+\.)?(?:findLibrary|libsLibrary|library|getLibrary)\s*\(\s*{_Q}([\w.-]+){_Q}\s*\)(?:\s*\.\s*get\(\))?")
+
+
+class _OwnPlugins:
+    """The plugins a build has of its own, in ``buildSrc`` or a build it includes.
+
+    One written as a script, ``build-logic.java.gradle.kts``, is as if it stood
+    in the modules that apply it. Of one written as a class it is not known
+    which do, so what it adds is taken to be for the whole build.
+    """
+
+    def __init__(self, files: ProjectFiles, settings: str) -> None:
+        root = files.root.resolve()
+        folders = {p.resolve() for pattern in ("buildSrc", "build-logic*", "gradle/buildSrc", "gradle/build-logic*") for p in files.root.glob(pattern)}
+        folders |= {(root / name).resolve() for name in re.findall(rf"\bincludeBuild\s*\(?\s*{_Q}([^\"'$\n]+){_Q}", settings)}
+        folders = {f for f in folders if f != root and f.is_relative_to(root) and f.is_dir()}
+        folders = {f for f in folders if not any(NOT_THE_PRODUCT.fullmatch(p) for p in f.relative_to(root).parts)}
+        self._scripts: dict[str, str] = {}
+        self._classes: list[str] = []
+        found = {p for f in folders for kind in ("*.kt", "*.kts", "*.gradle", "*.groovy", "*.java") for p in f.rglob(f"src/main/**/{kind}")}
+        for path in sorted(found)[:_MAX_BUILDS]:
+            if name := re.fullmatch(r"(.+)\.gradle(?:\.kts)?", path.name):
+                text = _read_script(path)
+                package = re.search(r"^package\s+([\w.]+)", text, re.M)
+                self._scripts[f"{package[1]}.{name[1]}" if package else name[1]] = text
+            elif not re.search(r"(?i)test|benchmark", path.name):
+                self._classes.append(_read_script(path))
+        self._used: set[str] = set()
+
+    def expand(self, text: str, seen: frozenset[str] = frozenset()) -> str:
+        """A build script with those of the plugins that it applies."""
+        parts = [text]
+        for names in _APPLIES.findall(text) if self._scripts and len(seen) < _MAX_APPLIED else ():
+            name = next(filter(None, names))
+            script = self._scripts.get(name) or self._scripts.get(name.replace("-", "."))
+            if script is not None and name not in seen:
+                self._used.add(name)
+                seen |= {name}
+                parts.append(self.expand(script, seen))
+        return "\n".join(parts)
+
+    def others(self) -> list[str]:
+        """The sources of the plugins that are not known to be for some modules only."""
+        applied = "\n".join(self._classes)
+        return self._classes + [text for name, text in self._scripts.items() if name not in self._used and f'"{name}"' in applied]
+
+
+#: ``id("build-logic.java")``, ``id 'acme.java'``, `` `acme-java` ``, ``apply plugin: "acme.java"``, ``plugins.apply("acme.java")``.
+_APPLIES = re.compile(
+    rf"\bid\s*\(?\s*{_Q}([\w.-]+){_Q}|^\s*`([\w.-]+)`\s*$|\bapply\s*\(?\s*plugin\s*[:=]\s*{_Q}([\w.-]+){_Q}|\.apply\s*\(\s*{_Q}([\w.-]+){_Q}\s*\)", re.M
+)
+
+
+#: ``compileOnly providers.provider { "g:a:$v" }``
+_PROVIDED = re.compile(rf"\b(?:\w+\.)?provider\s*\{{\s*({_Q}[^\"'\n]+{_Q})\s*\}}")
+_WORDS = rf"(?:(?:listOf|setOf|arrayOf)\s*\(|\[)(\s*{_Q}[^\"'\n]*{_Q}(?:\s*,\s*{_Q}[^\"'\n]*{_Q})*\s*,?\s*)[)\]]"
+#: ``["bcprov", "bcpkix"].each { name ->``, ``listOf("a", "b").forEach {``, ``for (name in names) {``.
+_LOOP = re.compile(
+    rf"(?:{_WORDS}|\b(\w+))\s*\.\s*(?:each|forEach|all)\s*\{{(?:\s*(\w+)\s*->)?|\bfor\s*\(\s*(?:\w+\s+)?(\w+)\s+in\s+(?:{_WORDS}|(\w+))\s*\)\s*\{{"
+)
+_NAMED_WORDS = re.compile(rf"\b(?:def|val|var)\s+(\w+)[^=\n]*=\s*{_WORDS}")
+
+
+def _unrolled(text: str) -> str:
+    """The script with each loop over a few names that declares packages written out."""
+    lists = {m[1]: m[2] for m in _NAMED_WORDS.finditer(text)}
+    added = 0
+    for m in reversed(list(_LOOP.finditer(text))):
+        words = re.findall(rf"{_Q}([^\"'\n]*){_Q}", m[1] or m[5] or lists.get(m[2] or m[6] or "") or "")
+        variable, end = m[3] or m[4] or "it", _closing(text, m.end())
+        body = text[m.end() : end]
+        used = re.compile(rf"\$\{{{variable}\}}|\${variable}\b(?!\.)")
+        if not 0 < len(words) <= 200 or len(body) > 5000 or not re.search(rf"{_Q}[^\"'\n]*:[^\"'\n]*{_Q}", body) or not used.search(body):
+            continue
+        added += len(words) * len(body) + sum(map(len, words)) * len(used.findall(body))
+        if added > _MAX_UNROLLED:
+            break
+        written = "\n".join(used.sub(lambda _, word=word: word, body) for word in words)  # type: ignore[misc]
+        text = f"{text[: m.start()]}\n{written}\n{text[end + 1 :]}"
+    return text
+
+
+def _without_helpers(text: str) -> str:
+    """The script with what its own short functions for a package and the property with its version stand for."""
+    text = re.sub(r"\$\{\"([\w.-]+)\"\.v\}", r"${\1.version}", text).replace("(constraints)", "constraints")
+    for m in reversed(list(re.finditer(rf"\bfindProject\s*\(\s*{_Q}([\w:.-]+){_Q}\s*\)\s*\?\.let\s*\{{", text))):
+        end = _closing(text, m.end())
+        text = text[: m.start()] + "\n" + re.sub(r"\(\s*it\s*\)", f'(project("{m[1]}"))', text[m.end() : end]) + text[end + 1 :]
+    text = _PROVIDED.sub(r"\1", _unrolled(text))
+    for block in _blocks(text, "javafx"):  # its plugin adds the modules named there
+        modules, version = re.search(r"\bmodules\b[^\n]*", block), re.search(rf"\bversion\s*(?:=|\(|\s)\s*{_Q}([^\"'\n]+){_Q}", block)
+        for name in re.findall(rf"{_Q}javafx\.([\w.]+){_Q}", modules[0]) if modules and version else ():
+            text += f'\ndependencies {{\n implementation "org.openjfx:javafx-{name.replace(".", "-")}:{version[1]}"\n}}\n'
+    for m in list(_HELPER.finditer(text)):
+        text = re.sub(
+            rf"\b{m[1]}\(\s*{_Q}([\w.-]+:([\w.-]+)){_Q}(?:\s*,\s*{_Q}([\w.-]+){_Q})?\s*\)",
+            lambda c, name=m[4]: f'{name}("{c[1]}:${{{c[3] or c[2]}.version}}")',  # type: ignore[misc]
+            text,
+        )
+    return text
+
+
+def _version_files(root: Path) -> dict[str, str]:
+    """The versions that a build keeps in a file of their own and reads itself."""
+    found: dict[str, str] = {}
+    for name in ("versions.properties", "gradle/versions.properties", "versions.yml", "versions.yaml"):
+        text = _read_text(root / name, MAX_MANIFEST_BYTES) if (root / name).is_file() else None
+        for key, value in re.findall(r"^([\w.-]+)[ \t]*[:=][ \t]*[\"']?(\d[^\s\"'#]*)", text or "", re.M):
+            found.setdefault(key, value)
     return found
 
 
@@ -1014,6 +1554,15 @@ def _blocks(text: str, name: str) -> list[str]:
         end = _closing(text, m.end())
         found.append(text[m.end() : end])
     return found
+
+
+def _without_blocks(text: str, name: str) -> str:
+    kept, start = [], 0
+    for m in re.finditer(rf"\b{name}\s*\{{", text):
+        if m.start() >= start:
+            kept.append(text[start : m.start()])
+            start = _closing(text, m.end()) + 1
+    return "".join([*kept, text[start:]])
 
 
 def _closing(text: str, start: int) -> int:

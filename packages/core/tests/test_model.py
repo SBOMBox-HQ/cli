@@ -555,7 +555,8 @@ def test_raw_data_is_preserved_verbatim() -> None:
 
 
 def test_grade_covers_the_five_letter_bands() -> None:
-    assert [grade.value for grade in Grade] == ["A", "B", "C", "D", "F"]
+    assert [grade.value for grade in Grade] == ["A", "B", "C", "D", "F", "N/A"]
+    assert {Grade.from_score(total / 10) for total in range(101)} == set(Grade) - {Grade.NONE}
 
 
 def test_a_score_category_applies_its_weight() -> None:

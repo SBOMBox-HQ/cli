@@ -16,13 +16,35 @@ import logging
 import os
 import re
 from collections.abc import Callable, Iterable
+from functools import partial
 from pathlib import Path
 
-from sbombox_core.generate.formats import builds, bundled, cms, copied, delivery, embedded, homebrew, languages, manifests, projects, scripts, tooling
+from sbombox_core.generate.formats import (
+    builds,
+    bundled,
+    cms,
+    copied,
+    delivery,
+    embedded,
+    homebrew,
+    jps,
+    languages,
+    manifests,
+    projects,
+    scripts,
+    tooling,
+)
 from sbombox_core.generate.formats.jvm import maven_install
 from sbombox_core.generate.formats.listing import Listing, key_of
-from sbombox_core.generate.lockfiles import MAX_MANIFEST_BYTES, NESTED_DEPTH, NOT_THE_PRODUCT, TEST_FOLDERS, _split_name, package_key
-from sbombox_core.generate.native import read_submodules
+from sbombox_core.generate.lockfiles import (
+    MAX_MANIFEST_BYTES,
+    NESTED_DEPTH,
+    NOT_THE_PRODUCT,
+    TEST_FOLDERS,
+    _split_name,
+    package_key,
+)
+from sbombox_core.generate.native import read_fetched, read_submodules
 from sbombox_core.generate.python import _read_text
 
 __all__ = ["FORMATS", "Listing", "key_of", "read_formats", "read_project"]
@@ -118,6 +140,8 @@ FORMATS: dict[str, Reader] = {
     "*.ts": projects.bun_dependency, "*.nuspec": projects.nuspec, ".gitrepo": projects.gitrepo, "stack.yaml": projects.stack,
     "*[Tt]hird[Pp]arty[Nn]otice*": projects.notices, "THIRD[-_]PARTY[-_]NOTICE*": projects.notices,
     "third[-_]party[-_]notice*": projects.notices,
+    "deps.txt": projects.archives, "versions.txt": projects.arrow_versions, "*.version": projects.julia_sources,
+    "foreign-resources.yaml": projects.foreign_resources,
     "package.yaml": manifests.hpack, "paket.dependencies": manifests.paket_dependencies,
 }  # fmt: skip
 
@@ -131,6 +155,9 @@ _OPEN_FOLDERS = {".github", ".circleci"}
 _FLATPAK = re.compile(r"[a-z]{2,}(?:\.[\w-]+){2,}\.(?:json|ya?ml)")
 #: Holds chart and page templates, which are the product, and templates of projects, which are not.
 _TEMPLATES = re.compile(r"(?i)templates?")
+#: A folder with code of others, and the lists that a project itself keeps at the top of it.
+_OF_OTHERS = re.compile(r"(?i)third[_-]?party|external|vendor(?:ed)?")
+_LISTS_OF_OTHERS = (projects.archives, projects.arrow_versions, tooling.component_governance)
 _MAX_FILES = 8000
 _MAX_PAGES = 3000
 
@@ -141,31 +168,58 @@ def read_formats(root: Path) -> list[Listing]:
 
 
 def read_project(
-    root: Path, *, include_tests: bool = False, npm: dict[str, set[str]] | None = None, more: Iterable[Listing] = ()
+    root: Path, *, include_tests: bool = False, npm: dict[str, set[str]] | None = None, more: Iterable[Listing] = (),
+    read: tuple[list[Listing], set[str]] | None = None,
 ) -> tuple[list[Listing], set[str]]:
     """What every file in :data:`FORMATS` below ``root`` lists, and the keys of the packages the project itself is.
 
-    ``npm`` has the npm packages in the project's lockfiles and their versions, ``more`` what was read elsewhere.
+    ``npm`` has the npm packages in the project's lockfiles and their versions, ``more`` what was read elsewhere,
+    and ``read`` what :func:`read_files` found if that was called before.
     """
-    found = []
+    found, own = read or read_files(root, include_tests=include_tests, npm=npm)
+    found += more
+    named = {copied.plain_name(c.name) for listing in found for c in listing.components if c.version}
+    for listing in found:  # a folder of what another list has with its version
+        if listing.label == copied.LABEL:
+            listing.components = [c for c in listing.components if c.version or copied.plain_name(c.name) not in named]
+    own |= {package_key(kind, *_split_name(kind, name)) for listing in found for kind, name in listing.own}
+    for listing in found:  # one part of the project that needs another
+        listing.components = [c for c in listing.components if c.version or key_of(c) not in own]
+    return [listing for listing in found if listing.components], own
+
+
+def read_files(root: Path, *, include_tests: bool = False, npm: dict[str, set[str]] | None = None) -> tuple[list[Listing], set[str]]:
+    """The part of :func:`read_project` that reads the files."""
+    with manifests.scanned(root):
+        return _read_files(root, include_tests, npm)
+
+
+#: What reading a file nobody expected may end in. One such file never stops the others from being read.
+_UNREADABLE = (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, RecursionError, re.error)
+
+
+def _read_files(root: Path, include_tests: bool, npm: dict[str, set[str]] | None) -> tuple[list[Listing], set[str]]:
+    found: list[Listing] = []
     own: set[str] = set()
     for path, reader in _files(root, include_tests):
         own.update(package_key(kind, *_split_name(kind, name)) for kind, name in _own(path))
         try:
             listing = reader(path)
-        except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, RecursionError) as exc:
+        except _UNREADABLE as exc:
             _log.warning("%s could not be read: %s", path.relative_to(root), exc)
             continue
         if listing is not None:
             found.append(listing)
-    if (listing := scripts.bundled(root, npm or {})) is not None:
-        found.append(listing)
-    found += [listing for read in (scripts.copied, copied.vendored, cms.wordpress, read_submodules) if (listing := read(root)) is not None]
-    found += more
-    own |= {package_key(kind, *_split_name(kind, name)) for listing in found for kind, name in listing.own}
-    for listing in found:  # one part of the project that needs another
-        listing.components = [c for c in listing.components if c.version or key_of(c) not in own]
-    return [listing for listing in found if listing.components], own
+    whole: tuple[Reader, ...] = (partial(scripts.bundled, locked=npm or {}), scripts.copied, copied.vendored, cms.wordpress, jps.intellij, read_submodules, read_fetched)
+    for read in whole:
+        try:
+            listing = read(root)
+        except _UNREADABLE as exc:
+            _log.warning("part of %s could not be read: %s", root, exc)
+            continue
+        if listing is not None:
+            found.append(listing)
+    return found, own
 
 
 def _own(path: Path) -> list[tuple[str, str]]:
@@ -188,14 +242,17 @@ def _files(root: Path, include_tests: bool = False) -> list[tuple[Path, Reader]]
         # Most often what a build leaves behind, but some keep the description of the build there.
         only_builds = "build" in below.parts
         only_pages = any(_TEMPLATES.fullmatch(p) for p in below.parts)
+        only_lists = bool(below.parts) and bool(_OF_OTHERS.fullmatch(below.name))
         folders[:] = sorted(
             f for f in folders
             if (f in _DOT_FOLDERS and (here == root or f == ".meteor") or not NOT_THE_PRODUCT.fullmatch(f) or _TEMPLATES.fullmatch(f)
-                or include_tests and TEST_FOLDERS.fullmatch(f) or f == "build" and (bazel or below.name == "scripts")) and f != "pixi_envs"
-        ) if len(below.parts) < NESTED_DEPTH else []  # fmt: skip
+                or include_tests and TEST_FOLDERS.fullmatch(f) or f == "build" and (bazel or below.name == "scripts") or _OF_OTHERS.fullmatch(f)) and f != "pixi_envs"
+        ) if len(below.parts) < NESTED_DEPTH and not only_lists else []  # fmt: skip
         for name in sorted(names):
             reader = _reader(name, below)
             if only_builds and reader not in (builds.bazel_workspace, projects.bun_dependency):
+                continue
+            if only_lists and reader not in _LISTS_OF_OTHERS and not (reader is builds.bazel_workspace and name.endswith(".bzl")):
                 continue
             if reader is scripts.page:
                 pages += 1

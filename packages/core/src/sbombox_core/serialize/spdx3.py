@@ -6,7 +6,6 @@ licences and relationships are elements of their own.
 
 from __future__ import annotations
 
-import re
 from typing import TYPE_CHECKING, Any
 
 from sbombox_core.model.component import ComponentType
@@ -22,6 +21,7 @@ from sbombox_core.serialize._common import (
     without_empty,
 )
 from sbombox_core.serialize.spdx2 import NAMESPACE, Ids
+from sbombox_core.util.licenses import OTHERS_REFERENCE, OWN_REFERENCE
 from sbombox_core.util.supplier import inferred_from
 
 if TYPE_CHECKING:
@@ -31,6 +31,8 @@ if TYPE_CHECKING:
 
 SPEC_VERSION = "3.0.1"
 _CREATION = "_:creationinfo"
+#: The element that stands for none.
+_NONE = f"https://spdx.org/rdf/{SPEC_VERSION}/terms/Core/NoneElement"
 #: CycloneDX lifecycle phase -> SPDX sbomType.
 SBOM_TYPES = {
     "design": "design",
@@ -63,8 +65,15 @@ class _Graph:
         self._ids = Ids()
         self._elements: list[dict[str, Any]] = []
         self._shared: dict[tuple[str, str], str] = {}
-        self._licences = LicenseTexts()
+        self._licences = LicenseTexts(additions=True)
         self._relationships = 0
+        # Elements are written once, so every licence is read before the first: a later
+        # component may have the text of a reference that an earlier one only names.
+        self._licences.expression(sbom.metadata.licenses)
+        for top in (*([sbom.metadata.component] if sbom.metadata.component else []), *sbom.components):
+            for component, _ in walk(top):
+                self._licences.expression(component.licenses)
+        self._definitions = self._licences.definitions()
 
     def document(self) -> dict[str, Any]:
         sbom, metadata = self._sbom, self._sbom.metadata
@@ -77,7 +86,7 @@ class _Graph:
             creation["createdUsing"] = tools  # type: ignore[assignment]
 
         root = metadata.component
-        described = [root] if root is not None else sbom.components[:1]
+        described = [root] if root is not None else sbom.components
         inventory = [*([root] if root is not None else []), *sbom.components]
         contains: dict[str, list[str]] = {}
         seen: set[str] = set()
@@ -97,8 +106,10 @@ class _Graph:
             targets = [t for d in dependency.depends_on if (t := self._id(self._ids.ref(d))) in seen]
             if source in seen and targets:
                 self._relate(source, "dependsOn", targets)
+        if root is not None and sbom.has_no_dependencies:
+            self._relate(self._id(self._ids.of(root)), "dependsOn", [_NONE], completeness="complete")
 
-        roots = [self._id(self._ids.of(c)) for c in described]
+        roots = list(dict.fromkeys(self._id(self._ids.of(c)) for c in described))
         members = [e["spdxId"] for e in self._elements]
         types = [SBOM_TYPES[p] for p in metadata.lifecycles if p in SBOM_TYPES]
         bom = self._element(
@@ -151,17 +162,20 @@ class _Graph:
         # The specification wants an agent. With nobody named, the software that made the file is one.
         return list(dict.fromkeys(found)) or [self._agent("SoftwareAgent", "SBOMBox")]
 
-    def _relate(self, source: str, kind: str, targets: list[str]) -> None:
+    def _relate(self, source: str, kind: str, targets: list[str], **fields: Any) -> None:
         self._relationships += 1
         ref = f"SPDXRef-Relationship-{self._relationships}"
-        self._element("Relationship", ref, **{"from": source}, relationshipType=kind, to=targets)
+        self._element("Relationship", ref, **{"from": source}, relationshipType=kind, to=targets, **fields)
 
     def _licence(self, expression: str) -> str:
         if ("licence", expression) not in self._shared:
-            texts = []
-            for ref in re.findall(r"LicenseRef-[A-Za-z0-9.-]+", expression):
-                if ref in self._licences.custom:
-                    texts.append({"type": "DictionaryEntry", "key": ref, "value": self._licence_text(ref)})
+            texts = [
+                {"type": "DictionaryEntry", "key": ref, "value": self._licence_text(ref)}
+                for ref in dict.fromkeys(OWN_REFERENCE.findall(expression))
+            ]
+            for document, ref in dict.fromkeys(OTHERS_REFERENCE.findall(expression)):
+                uri = f"{self._licences.documents[document].uri.partition('#')[0]}#{ref}"
+                texts.append({"type": "DictionaryEntry", "key": f"{document}:{ref}", "value": uri})
             element = self._element(
                 "simplelicensing_LicenseExpression",
                 f"SPDXRef-License-{len(self._shared) + 1}",
@@ -173,7 +187,7 @@ class _Graph:
 
     def _licence_text(self, ref: str) -> str:
         if ("text", ref) not in self._shared:
-            name, text = self._licences.custom[ref]
+            name, text = self._definitions[ref]
             element = self._element(
                 "simplelicensing_SimpleLicensingText",
                 f"SPDXRef-LicenseText-{len(self._shared) + 1}",

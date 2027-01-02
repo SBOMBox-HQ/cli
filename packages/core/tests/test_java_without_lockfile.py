@@ -123,6 +123,26 @@ def test_maven_reads_parents_properties_boms_exclusions_and_moved_packages(tmp_p
     assert details.unread == 1
 
 
+def test_lists_of_versions_that_import_each_other_are_survived(tmp_path: Path) -> None:
+    def bom(name: str, *imports: str) -> str:
+        listed = "".join(_dep(f"org.ring:{i}:1", type="pom", scope="import") for i in imports)
+        return _pom(f"org.ring:{name}:1", managed=listed + _dep(f"org.lib:{name}:2"))
+
+    boms = {f"org.ring:{n}:1": bom(n, *i) for n, i in {"a": "b", "b": "c", "c": "a", "own": ["own"]}.items()}
+    for number in range(12):  # read at the same time, each from another place in the circle
+        first = ["a", "b", "c", "own"][number % 4]
+        folder = tmp_path / f"m{number}"
+        folder.mkdir()
+        (folder / "pom.xml").write_text(
+            _pom(f"org.app:m{number}:1", _dep(f"org.lib:{first}"), managed=_dep(f"org.ring:{first}:1", type="pom", scope="import"))
+        )
+    modules = "".join(f"<module>m{n}</module>" for n in range(12))
+    root = _pom("org.app:root:1", more=f"<packaging>pom</packaging><modules>{modules}</modules>")
+    (tmp_path / "pom.xml").write_text(root)
+    found = _found(_resolve(tmp_path, {**boms, **{f"org.lib:{n}:2": _pom(f"org.lib:{n}:2") for n in ("a", "b", "c", "own")}})[0])
+    assert found == {f"org.lib:{n}:2": "compile" for n in ("a", "b", "c", "own")}
+
+
 def test_modules_are_joined_and_are_not_packages_themselves(tmp_path: Path) -> None:
     module = "<project><parent><groupId>acme</groupId><artifactId>all</artifactId><version>1</version></parent>"
     _write(tmp_path, {
@@ -229,11 +249,12 @@ def test_a_package_whose_version_is_unknown_stays_listed(tmp_path: Path) -> None
     assert details.unread == 1
 
 
-def test_a_dependencys_own_exclusions_replace_the_managed_ones(tmp_path: Path) -> None:
+def test_a_dependencys_own_exclusions_add_to_the_managed_ones(tmp_path: Path) -> None:
+    """As in Maven's own tree of Dropwizard, where Liquibase leaves out more than the managed entry does."""
     managed = _dep("g:a:1", exclusions=_exclude("g", "x"))
     _write(tmp_path, {"pom.xml": _pom("acme:app:1", _dep("g:a", exclusions=_exclude("g", "y")), managed=managed)})
     sbom, _, _ = _resolve(tmp_path, {"g:a:1": _pom("g:a:1", _dep("g:x:1"), _dep("g:y:1"))})
-    assert set(_found(sbom)) == {"g:a:1", "g:x:1"}
+    assert set(_found(sbom)) == {"g:a:1"}
 
 
 def test_a_platforms_versions_reach_indirect_packages_and_other_modules(tmp_path: Path) -> None:
@@ -411,6 +432,27 @@ def test_one_gradle_configuration_can_take_several_packages(tmp_path: Path) -> N
         "g:a:1": "compile", "g:b:2": "compile", "g:c:3": "compile", "g:d:4": "runtime", "g:e:5": "runtime",
         "g:f:6": "compile",
     }  # fmt: skip
+
+
+def test_source_sets_and_suites_of_tests_do_not_ship(tmp_path: Path) -> None:
+    _write(tmp_path, {"build.gradle.kts": """
+        kotlin {
+            sourceSets {
+                commonMain.dependencies { implementation("g:a:1") }
+                val jvmMain by getting { dependencies { api("g:b:1") } }
+                commonTest.dependencies {
+                    implementation("g:mock:1")
+                }
+                val jvmTest by getting { dependencies { implementation("g:t:1") } }
+                named("iosTest") { dependencies { runtimeOnly("g:u:1") } }
+                val latest by getting { dependencies { implementation("g:c:1") } }
+            }
+        }
+        testing { suites { register<JvmTestSuite>("slow") { dependencies { implementation("g:v:1") } } } }
+        dependencies { implementation("g:d:1") }
+    """})  # fmt: skip
+    sbom, _, _ = _resolve(tmp_path, {})
+    assert set(_found(sbom)) == {"g:a:1", "g:b:1", "g:c:1", "g:d:1"}
 
 
 def test_builds_in_subfolders_are_resolved_each_on_its_own(tmp_path: Path) -> None:
@@ -598,3 +640,164 @@ def test_react_natives_android_packages_follow_the_npm_package(
         "io.github.react-native-community:jsc-android:2026004.1.0": "",
     })  # fmt: skip
     assert set(_found(sbom)) == {"g:library:1", *expected}
+
+
+def test_what_android_adds_for_older_phones_ships(tmp_path: Path) -> None:
+    _write(tmp_path, {"build.gradle": """
+        dependencies {
+            implementation "g:a:1"
+            coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.5"
+            androidTestImplementation "g:tester:1"
+        }
+    """})
+    sbom, _, _ = _resolve(tmp_path, {})
+    assert {c.name for c in sbom.components if c.type.value == "library"} == {"a", "desugar_jdk_libs"}
+
+
+GUAVA, OURS = ("com.google.guava", "guava", "33.0.0-jre"), ("com.acme", "billing", "1.0")
+
+
+def _asks(root: Path) -> tuple[bool, bool]:
+    """Whether Guava, and whether a package of the company's own, may be looked up."""
+    sources = PackageSources(ProjectFiles(root), private=())
+    return tuple(sources.withheld("maven", *package) is None for package in (GUAVA, OURS))  # type: ignore[return-value]
+
+
+def test_what_everyone_knows_is_looked_up_next_to_a_private_repository(tmp_path: Path) -> None:
+    private = "https://nexus.acme.test/repo"
+    pom = _write(tmp_path / "pom", {"pom.xml": _pom("x:app:1", more=_repositories(private))})
+    assert _asks(pom) == (True, False)
+    sources = PackageSources(ProjectFiles(pom), private=())
+    assert sources.withheld("maven", "com.google.guava", "guava", "33.0.0-acme-2")  # says who patched it
+    assert sources.withheld("maven", "com.google.guava", "guava-of-ours", "33.0.0")
+    gradle = 'repositories {{\n maven {{ url "{}" }}\n {} }}\n'
+    assert _asks(_write(tmp_path / "gradle", {"build.gradle": gradle.format(private, "mavenCentral()")})) == (True, False)
+
+
+def test_what_a_public_pom_names_is_public_too(tmp_path: Path) -> None:
+    """A name that Maven Central itself hands out is no secret, but a version of our own of it can be."""
+    parent = "<parent><groupId>g.above</groupId><artifactId>parent</artifactId><version>7</version></parent>"
+    central = {
+        "com.google.guava:guava:33.0.0-jre": _pom("com.google.guava:guava:33.0.0-jre", _dep("g:brought:1"), _dep("g:patched:1"), more=parent),
+        "g.above:parent:7": _pom("g.above:parent:7", _dep("g:inherited:1"), managed=_dep("g:managed:v1-of-them")),
+        **{f"g:{n}:{v}": _pom(f"g:{n}:{v}") for n, v in (
+            ("brought", "1"), ("inherited", "1"), ("managed", "v1-of-them"), ("patched", "1-acme"), ("other", "1"))},
+    }  # fmt: skip
+    root = _write(tmp_path, {"pom.xml": _pom(
+        "x:app:1", _dep("com.google.guava:guava:33.0.0-jre"), _dep("g:brought:1"), _dep("g:managed:v1-of-them"), _dep("com.acme:billing:1.0"),
+        managed=_dep("g:patched:1-acme"), more=_repositories("https://nexus.acme.test/repo"),
+    )})  # fmt: skip
+    sbom, _, asked = _resolve(root, central)
+    asked_for = {a.rsplit("/", 1)[1].removesuffix(".pom") for a in asked if a.endswith(".pom")}
+    assert asked_for == {"guava-33.0.0-jre", "parent-7", "brought-1", "inherited-1", "managed-v1-of-them"}
+    assert {"brought", "inherited", "managed", "patched", "billing"} <= {c.name for c in sbom.components}
+
+
+def test_modules_of_tests_do_not_ship(tmp_path: Path) -> None:
+    modules = "<modules><module>core</module><module>benchmarks</module><module>integration-tests</module><module>test-framework</module></modules>"
+    _write(tmp_path, {
+        "pom.xml": _pom("x:all:1", more=f"<packaging>pom</packaging>{modules}"),
+        "core/pom.xml": _pom("x:core:1", _dep("g:a:1")),
+        "benchmarks/pom.xml": _pom("x:benchmarks:1", _dep("g:jmh:1"), _dep("x:core:1")),
+        "integration-tests/pom.xml": _pom("x:tests:1", _dep("g:tester:1")),
+        "test-framework/pom.xml": _pom("x:framework:1", _dep("g:published:1")),
+    })  # fmt: skip
+    assert set(_found(_resolve(tmp_path, {})[0])) == {"g:a:1", "g:published:1"}
+
+
+def test_a_build_that_never_asks_maven_central_tells_it_nothing(tmp_path: Path) -> None:
+    private = "https://nexus.acme.test/repo"
+    instead = f"<repositories><repository><id>central</id><url>{private}</url></repository></repositories>"
+    assert _asks(_write(tmp_path / "pom", {"pom.xml": _pom("x:app:1", more=instead)})) == (False, False)
+    only = f'repositories {{ maven {{ url "{private}" }} }}\n'
+    assert _asks(_write(tmp_path / "gradle", {"build.gradle": only})) == (False, False)
+    _write(Path.home(), {".m2/settings.xml": f"<settings><mirrors><mirror><mirrorOf>*</mirrorOf><url>{private}</url></mirror></mirrors></settings>"})  # noqa: E501
+    assert _asks(_write(tmp_path / "mirror", {"pom.xml": _pom("x:app:1")})) == (False, False)
+
+
+def test_a_repositorys_address_can_be_in_a_property(tmp_path: Path) -> None:
+    def parent(url: str) -> str:
+        return _pom("x:parent:1", more=f"<properties><their.repo>{url}</their.repo></properties>")
+
+    child = _pom("x:app:1", more="<parent><groupId>x</groupId><artifactId>parent</artifactId><version>1</version></parent>"
+                 + _repositories("${their.repo}/public"))  # fmt: skip
+    for name, url, public in (("a", "https://repo.jenkins-ci.org", True), ("b", "https://nexus.acme.test", False)):
+        root = _write(tmp_path / name, {"pom.xml": parent(url), "app/pom.xml": child})
+        assert _asks(root) == (True, public)
+    of_an_example = _pom("x:app:1", more=_repositories("https://repo.example.com/maven2"))
+    assert _asks(_write(tmp_path / "c", {"pom.xml": of_an_example})) == (True, True)
+    unknown = _pom("x:app:1", more=_repositories("${nobody.says}"))
+    assert _asks(_write(tmp_path / "d", {"pom.xml": unknown})) == (True, False)
+
+
+def test_a_project_with_thousands_of_build_files_is_read_whole(tmp_path: Path) -> None:
+    root = _write(tmp_path, {f"m{n}/pom.xml": "" for n in range(2100)} | {"pom.xml": _pom("x:app:1")})
+    assert _asks(root) == (True, True)
+
+
+OKHTTP = """
+[versions]
+okhttp = "4.9.2"
+[libraries]
+okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
+junit = { module = "junit:junit", version = "4.13.2" }
+"""
+
+
+def test_a_catalog_named_in_the_settings_is_read(tmp_path: Path) -> None:
+    build = "dependencies { implementation(libs.okhttp)\n testImplementation(libs.junit) }"
+    _write(tmp_path, {
+        "settings.gradle.kts": 'dependencyResolutionManagement { versionCatalogs { create("libs") '
+                               '{ from(files("packages/core/gradle/libs.versions.toml")) } } }\ninclude(":app")',
+        "packages/core/gradle/libs.versions.toml": OKHTTP,
+        "app/build.gradle.kts": build,
+    })  # fmt: skip
+    sbom, details, _ = _resolve(tmp_path, {})
+    assert (set(_found(sbom)), details.unread) == ({"com.squareup.okhttp3:okhttp:4.9.2"}, 0)
+
+
+def test_a_catalog_written_out_in_the_settings_is_read(tmp_path: Path) -> None:
+    _write(tmp_path, {
+        "settings.gradle": """
+            dependencyResolutionManagement { versionCatalogs { libs {
+                version('okhttp', '4.9.2')
+                library('okhttp', 'com.squareup.okhttp3', 'okhttp').versionRef('okhttp')
+                library('gson', 'com.google.code.gson:gson:2.10')
+                library('junit', 'junit:junit:4.13.2')
+                bundle('net', ['okhttp', 'gson'])
+            } } }
+        """,
+        "build.gradle": "dependencies { implementation libs.bundles.net\n testImplementation libs.junit }",
+    })  # fmt: skip
+    sbom, details, _ = _resolve(tmp_path, {})
+    assert set(_found(sbom)) == {"com.squareup.okhttp3:okhttp:4.9.2", "com.google.code.gson:gson:2.10"}
+    assert details.unread == 0
+
+
+def test_what_a_missing_catalog_would_say_is_counted(tmp_path: Path) -> None:
+    _write(tmp_path, {"build.gradle": "dependencies { implementation libs.okhttp }"})
+    _, details, _ = _resolve(tmp_path, {})
+    assert details.unread == 1
+
+
+def test_profiles_maven_uses_when_nobody_asks_for_one(tmp_path: Path) -> None:
+    def profile(activation: str, name: str) -> str:
+        return f"<profile><activation>{activation}</activation><dependencies>{_dep(f'g:{name}:1')}</dependencies></profile>"
+
+    unless_told = profile("<property><name>!skip</name></property>", "unless-told")
+    if_told = profile("<property><name>native</name></property>", "if-told")
+    new_java, old_java = profile("<jdk>[9,)</jdk>", "new-java"), profile("<jdk>1.8</jdk>", "old-java")
+    windows = profile("<os><family>windows</family></os>", "windows")
+    usual = profile("<activeByDefault>true</activeByDefault>", "usual")
+    _write(tmp_path, {"pom.xml": _pom("x:app:1", _dep("g:a:1"), more=f"<profiles>{unless_told}{if_told}{new_java}{old_java}{windows}</profiles>")})
+    central = {"g:a:1": _pom("g:a:1", more=f"<profiles>{usual}</profiles>")}
+    sbom, _, _ = _resolve(tmp_path, central)
+    assert set(_found(sbom)) == {"g:a:1", "g:unless-told:1", "g:new-java:1", "g:usual:1"}
+
+
+def test_the_parents_group_and_version_as_old_poms_write_them(tmp_path: Path) -> None:
+    parent = "<parent><groupId>g</groupId><artifactId>parent</artifactId><version>2</version></parent>"
+    old = f"<project>{parent}<groupId>${{parent.groupId}}</groupId><artifactId>a</artifactId><version>${{parent.version}}</version><dependencies>{_dep('g:b:1')}</dependencies></project>"  # noqa: E501
+    _write(tmp_path, {"pom.xml": _pom("x:app:1", _dep("g:a:2"))})
+    sbom, _, _ = _resolve(tmp_path, {"g:a:2": old, "g:parent:2": _pom("g:parent:2")})
+    assert set(_found(sbom)) == {"g:a:2", "g:b:1"}

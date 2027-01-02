@@ -11,6 +11,7 @@ from sbombox_core.generate.formats.languages import _text, _yaml
 from sbombox_core.generate.formats.listing import Listing, sha256
 from sbombox_core.generate.lockfiles import _dict, _str
 from sbombox_core.util.cpes import known_cpe
+from sbombox_core.util.substitute import MAX_ADDED, substitute
 
 __all__: list[str] = []
 
@@ -50,7 +51,7 @@ def cmake(path: Path) -> Listing | None:
     own = {m.lower() for m in re.findall(r"\bproject\s*\(\s*\"?([\w.-]+)", text, re.I)}
     found = Listing("CMake", path)
     for tool, body in given:
-        body = re.sub(r"\$\{(\w+)\}", lambda m: values.get(m[1], m[0]), body)
+        body = substitute(r"\$\{(\w+)\}", lambda m: values.get(m[1], m[0]), body)
         words = [w for w in re.findall(r'"[^"]*"|\S+', body) if tool or "$" not in w]
         optional = "REQUIRED" not in words
         if tool:
@@ -79,12 +80,17 @@ def _library(found: Listing, name: str, wanted: str, optional: bool, own: set[st
 # ------------------------------------------------------------------ make
 
 
+def _replaced(m: re.Match[str]) -> str:
+    """``$(subst from,to,text)``."""
+    return m[3].replace(m[1], m[2]) if m[3].count(m[1]) * len(m[2]) <= MAX_ADDED else m[0]
+
+
 def _filled(text: str, values: dict[str, str]) -> str:
     """``text`` with its variables, and the few functions of make that names and addresses use."""
     for _ in range(12):
         before = text
-        text = re.sub(r"\$[({]([\w.-]+)[)}]", lambda m: values.get(m[1], m[0]), text)
-        text = re.sub(r"\$\(subst ([^,()]*),([^,()]*),([^()$]*)\)", lambda m: m[3].replace(m[1], m[2]), text)
+        text = substitute(r"\$[({]([\w.-]+)[)}]", lambda m: values.get(m[1], m[0]), text)
+        text = substitute(r"\$\(subst ([^,()]*),([^,()]*),([^()$]*)\)", _replaced, text)
         text = re.sub(r"\$\(strip ([^()$]*)\)", lambda m: m[1].strip(), text)
         text = re.sub(r"\$\(call github,([^,()$]+),([^,()$]+),([^()$]+)\)",
                       lambda m: f"https://github.com/{m[1].strip()}/{m[2].strip()}/archive/{m[3].strip()}", text)  # fmt: skip

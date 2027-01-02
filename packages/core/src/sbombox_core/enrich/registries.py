@@ -3,12 +3,12 @@
 Used by :mod:`sbombox_core.generate.complete` to fill what a lockfile does not
 record. One lookup per package, in this order, stopping when nothing is missing:
 
-* npm: the registry first, as one answer has the licence, author, maintainers
-  and archive digest. deps.dev only when the registry gives no SPDX licence,
-  or no supplier.
 * deps.dev (``api.deps.dev``) for licences, and the source repository that
-  names a supplier when the registry does not: Go, Maven, Cargo, NuGet,
-  RubyGems. :func:`prefetch` asks it about up to 100 packages per request.
+  names a supplier: npm, Go, Maven, Cargo, NuGet, RubyGems, PyPI.
+  :func:`prefetch` asks it about up to 100 packages per request, so a project
+  with thousands of packages needs a few dozen requests. npm's registry is
+  asked first when the archive digest is missing too, as it has everything in
+  one answer.
 * The ecosystem's own registry for authors, publishers and archive digests:
   RubyGems, NuGet (nuspec), Maven Central and Google's Maven repository (POM
   and archive digest), Hex,
@@ -74,6 +74,7 @@ _DEPS_DEV_SYSTEMS = {
     "cargo": "cargo",
     "nuget": "nuget",
     "gem": "rubygems",
+    "pypi": "pypi",
 }
 _MAX_LICENSE_BYTES = 200_000
 #: A licence file on GitHub, as older NuGet packages link to it.
@@ -83,6 +84,7 @@ _GITHUB_LICENSE = re.compile(
 )
 _GITHUB_REPOSITORY = re.compile(r"(?i)(?:https?|git)://(?:www\.)?github\.com/([\w.-]+)/([\w.-]+?)(?=/|$|\.git)")
 _LICENSE_NAMES = ("LICENSE", "LICENSE.md", "LICENSE.txt", "License.txt", "license.txt")
+_REPOSITORY_PAGE = re.compile(r"https?://(?:www\.)?(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org)/[\w.-]+/[\w.-]+")
 _NUGET_CATALOGUE = re.compile(r"https://api\.nuget\.org/v3/catalog0/data/[\w.]+/[\w.+-]+\.json")
 #: Up to 5,000 fit in one request, but large answers come in pages.
 _BATCH_URL = "https://api.deps.dev/v3alpha/versionbatch"
@@ -90,16 +92,19 @@ _BATCH_SIZE = 100
 _BATCHES = 8
 #: Fewer packages than this are asked about one by one.
 _BATCH_FROM = 10
-#: Groups Google publishes in its own Maven repository, not in Maven Central.
+#: Groups Google publishes in its own Maven repository, though some of their packages are only in Maven Central.
 _GOOGLE_GROUPS = re.compile(
     r"(androidx|android\.arch|com\.android|com\.google\.(android|firebase|gms|mlkit|ar|ai\.edge))(\..+)?"
 )
 #: Hosts whose path starts with an owner (user or organisation).
 _FORGES = {"github.com", "gitlab.com", "bitbucket.org", "codeberg.org"}
 _MAX_TEXT = 200
+_MAX_PARENTS = 10
 #: The host asked first for each purl type, where it is not deps.dev.
 _FIRST_HOSTS = {
     "npm": "registry.npmjs.org",
+    "maven": "repo1.maven.org",
+    "gem": "index.rubygems.org",
     "hex": "hex.pm",
     "pub": "pub.dev",
     "cocoapods": "cdn.jsdelivr.net",
@@ -174,6 +179,12 @@ class _Asker:
             self._answers[url] = answer.value
         return self._answers[url]
 
+    def headers(self, url: str) -> dict[str, str] | None:
+        """What the server says about a file, without the file."""
+        answer = self.client.fetch(url, head=True)
+        self.final = self.final and answer.final
+        return answer.value if isinstance(answer.value, dict) else None
+
     def file_in(self, archive: str, path: str) -> str | None:
         """The text file ``path`` in the zip file at ``archive``, downloading little else."""
         wanted = path.replace("\\", "/").removeprefix("./").lower()
@@ -219,7 +230,7 @@ class _RemoteFile(io.RawIOBase):
             raise OSError("no such part")
         content, start, size = answer.value
         self._parts.append((start, content))
-        return size
+        return int(size)
 
     def seekable(self) -> bool:
         return True
@@ -289,8 +300,7 @@ def lookup(
         needs = needs | asked
     http = _Asker(client, feeds, qualifiers)
     if central_first and purl_type == "maven":
-        base = _maven_base(namespace, name, version)
-        if base is None or http.get(f"{base}.pom", accept_json=False) is None:
+        if all(http.get(f"{b}.pom", accept_json=False) is None for b in maven_addresses(namespace, name, version)):
             return PackageFacts()
     facts = _ask(purl_type, namespace, name, version, http, needs)
     if cache is not None and http.final and (facts.licenses or facts.supplier or facts.hash):
@@ -322,11 +332,15 @@ def _cached(cache: LookupCache | None, key: str) -> tuple[PackageFacts, set[str]
 
 
 def _asks_deps_dev(purl_type: str, needs: set[str]) -> bool:
-    """Whether a lookup starts at deps.dev: for a licence, or a supplier the registry does not name."""
-    return (
-        purl_type in _DEPS_DEV_SYSTEMS
-        and purl_type != "npm"
-        and bool("license" in needs or ("supplier" in needs and purl_type in ("cargo", "golang", "maven")))
+    """Whether a lookup starts at deps.dev, which answers for many packages at once.
+
+    It has no digests. npm's registry gives everything in one answer, so for a
+    digest that is asked instead.
+    """
+    if purl_type == "npm":
+        return "hash" not in needs
+    return purl_type in _DEPS_DEV_SYSTEMS and bool(
+        "license" in needs or ("supplier" in needs and purl_type in ("cargo", "golang", "maven", "gem", "pypi"))
     )
 
 
@@ -341,7 +355,7 @@ def prefetch(
     """
     todo: dict[tuple[str, str, str], str] = {}
     for purl_type, namespace, name, version, needs in wanted:
-        if not _asks_deps_dev(purl_type, needs):
+        if not _asks_deps_dev(purl_type, needs) or purl_type == "npm" and jsr_name(namespace, name):
             continue
         stored = _cached(cache, _cache_key(purl_type, namespace, name, version))
         if stored is not None and needs <= stored[1]:
@@ -372,14 +386,22 @@ def _ask(purl_type: str, namespace: str | None, name: str, version: str, http: _
     if purl_type == "npm" and jsr_name(namespace, name):
         _jsr(facts, name, version, http, needs)
     elif purl_type == "npm":
-        stated = _npm(facts, namespace, name, version, http)
-        if _still_needed(facts, needs - {"hash"}):  # deps.dev has no digests
+        first = _asks_deps_dev(purl_type, needs)
+        if first:
             _deps_dev(facts, "npm", purl_type, namespace, name, version, http)
-        facts.licenses = facts.licenses or stated
+            _supplier_from_url(facts, facts.source_repo or "")
+        if _still_needed(facts, needs):
+            stated = _npm(facts, namespace, name, version, http)
+            _supplier_from_url(facts, facts.source_repo or "")  # the same supplier, whichever was asked
+            if not first and _still_needed(facts, needs - {"hash"}):
+                _deps_dev(facts, "npm", purl_type, namespace, name, version, http)
+            facts.licenses = facts.licenses or stated
     else:
         system = _DEPS_DEV_SYSTEMS.get(purl_type)
         if system and _asks_deps_dev(purl_type, needs):
             _deps_dev(facts, system, purl_type, namespace, name, version, http)
+            if purl_type in ("gem", "pypi"):  # their registries take one request for each package
+                _supplier_from_url(facts, facts.source_repo or "")
         handler = _REGISTRIES.get(purl_type)
         if handler is not None and _still_needed(facts, needs):
             handler(facts, namespace, name, version, http, needs)
@@ -447,10 +469,14 @@ def _deps_dev(
     if licenses and not facts.licenses:
         facts.licenses = licenses
         facts.sources.append("deps.dev")
-    for link in data.get("links") or []:
-        if isinstance(link, dict) and link.get("label") == "SOURCE_REPO" and isinstance(link.get("url"), str):
+    links = [link for link in data.get("links") or [] if isinstance(link, dict) and isinstance(link.get("url"), str)]
+    for link in links:
+        if link.get("label") == "SOURCE_REPO":
             facts.source_repo = facts.source_repo or repository_url(link["url"])
             break
+    if facts.source_repo is None and purl_type == "gem":  # most gems give their repository as the home page
+        pages = [link["url"].removesuffix("/") for link in links if link.get("label") == "HOMEPAGE"]
+        facts.source_repo = next((repository_url(p) for p in pages if _REPOSITORY_PAGE.fullmatch(p)), None)
 
 
 def facts_from_address(purl_type: str, namespace: str | None, name: str, repository: str | None) -> PackageFacts:
@@ -492,6 +518,15 @@ def _supplier_from_path(facts: PackageFacts, path: str) -> None:
 def _rubygems(
     facts: PackageFacts, namespace: str | None, name: str, version: str, http: _Asker, needs: set[str]
 ) -> None:
+    if "hash" in needs and not facts.hash:
+        # The list Bundler reads: small, and served from a cache.
+        listed = http.get(f"https://index.rubygems.org/info/{_seg(name)}", accept_json=False)
+        line = re.search(rf"^{re.escape(version)} [^\n]*\bchecksum:([0-9a-f]{{64}})", listed, re.M) if isinstance(listed, str) else None
+        if line:
+            facts.hash = ("SHA-256", line[1])
+            facts.sources.append("rubygems.org")
+        if not _still_needed(facts, needs):
+            return
     data = http.get(f"https://rubygems.org/api/v2/rubygems/{_seg(name)}/versions/{_seg(version)}.json")
     if not isinstance(data, dict):
         return
@@ -509,6 +544,11 @@ def _rubygems(
 
 def _nuget(facts: PackageFacts, namespace: str | None, name: str, version: str, http: _Asker, needs: set[str]) -> None:
     lower, version = name.lower(), version.lower()
+    if "hash" in needs and not facts.hash and (digest := _nuget_hash(lower, version, http)):
+        facts.hash = digest
+        facts.sources.append("nuget.org")
+        if not _still_needed(facts, needs):
+            return
     root = None
     for base in _nuget_bases(http):
         package = f"{base}/{_seg(lower)}/{_seg(version)}"
@@ -519,7 +559,7 @@ def _nuget(facts: PackageFacts, namespace: str | None, name: str, version: str, 
     if root is None:
         return
     here = base == _NUGET
-    facts.sources.append("nuget.org" if here else urlparse(base).hostname or "")
+    facts.sources.append("nuget.org" if here else urlparse(base).hostname or "")  # listed once in the end
     metadata = root.find("{*}metadata")
     if metadata is None:
         return
@@ -545,19 +585,22 @@ def _nuget(facts: PackageFacts, namespace: str | None, name: str, version: str, 
     if authors:
         facts.authors = [authors]
     if owners or authors:
-        facts.supplier = (owners or authors or "")[:_MAX_TEXT]
-    if "hash" in needs and not facts.hash and here:
-        facts.hash = _nuget_hash(lower, version, http)
+        facts.supplier = (authors or owners or "")[:_MAX_TEXT]
 
 
 def _nuget_bases(http: _Asker) -> Iterator[str]:
     """Where packages are: nuget.org, then the project's other public feeds, whose index says where."""
     yield _NUGET
-    for feed in http.feeds[:_MAX_FEEDS]:
-        for resource in _dict(http.get(feed)).get("resources") or []:
+    yield from (base for _, base in nuget_bases(http.get, http.feeds))
+
+
+def nuget_bases(get: Callable[[str], Any], feeds: Sequence[str]) -> Iterator[tuple[str, str]]:
+    """Where these feeds keep their packages: the feed, and the address."""
+    for feed in feeds[:_MAX_FEEDS]:
+        for resource in _dict(get(feed)).get("resources") or []:
             kind, address = _dict(resource).get("@type"), _dict(resource).get("@id")
             if str(kind).startswith("PackageBaseAddress/") and str(address).startswith("https://"):
-                yield str(address).rstrip("/")
+                yield feed, str(address).rstrip("/")
                 break
 
 
@@ -596,10 +639,13 @@ def _nuget_license(metadata: Any, archive: str, version: str, http: _Asker, name
     path = f"https://raw.githubusercontent.com/{repository[1]}/{repository[2].removesuffix('.git')}"
     exact = commit if source and commit and re.fullmatch(r"[0-9a-f]{40}", commit) else None
     names_ = dict.fromkeys([*([linked[3].rpartition("/")[2]] if linked else []), *_LICENSE_NAMES])
-    for ref in [exact] if exact else [f"v{_seg(version)}", _seg(version)]:
-        for file in names_:
-            if text := http.page(f"{path}/{ref}/{file}"):
-                return _license_named(text)
+    places = [f"{path}/{ref}/{file}" for ref in ([exact] if exact else [f"v{_seg(version)}", _seg(version)]) for file in names_]
+    for number, place in enumerate(places):
+        if number == 1:  # each takes a while to say it has none
+            with ThreadPoolExecutor(len(places)) as pool:
+                list(pool.map(http.page, places[1:]))
+        if text := http.page(place):
+            return _license_named(text)
     for later in _later_releases(name, version, http) if name and linked else ():
         node = later.find("{*}repository")
         at = node.get("commit") if node is not None else None
@@ -623,7 +669,7 @@ def _later_releases(name: str, version: str, http: _Asker) -> Iterator[Any]:
 
 
 _NUGET = "https://api.nuget.org/v3-flatcontainer"
-_MAX_FEEDS = 6
+_MAX_FEEDS = 24
 _MAX_LATER = 5
 _MICROSOFT = "Microsoft Software License Terms"
 #: Pages with those terms, each under its own title. The links outlived some of the pages.
@@ -652,44 +698,73 @@ def _license_named(text: str | None) -> str | None:
 
 
 def _nuget_hash(name: str, version: str, http: _Asker) -> tuple[str, str] | None:
-    """The digest of the package file, from nuget.org's catalogue."""
+    """The digest of the package file, as nuget.org sends it along with the file, or else from its catalogue."""
+    headers = http.headers(f"{_NUGET}/{_seg(name)}/{_seg(version)}/{_seg(name)}.{_seg(version)}.nupkg")
+    if headers is None:  # not a package of nuget.org
+        return None
+    if digest := _sha512(headers.get("x-ms-meta-sha512")):
+        return digest
     listing = http.get(f"https://api.nuget.org/v3/registration5-gz-semver2/{_seg(name)}/{_seg(version)}.json")
     address = listing.get("catalogEntry") if isinstance(listing, dict) else None
     if not isinstance(address, str) or not _NUGET_CATALOGUE.fullmatch(address):
         return None
-    entry = http.get(address)
-    if not isinstance(entry, dict) or entry.get("packageHashAlgorithm") != "SHA512":
-        return None
+    entry = _dict(http.get(address))
+    return _sha512(entry.get("packageHash")) if entry.get("packageHashAlgorithm") == "SHA512" else None
+
+
+def _sha512(text: Any) -> tuple[str, str] | None:
+    """A digest written in base64."""
     try:
-        raw = base64.b64decode(str(entry.get("packageHash")), validate=True)
+        raw = base64.b64decode(str(text), validate=True)
     except ValueError:
         return None
     return ("SHA-512", raw.hex()) if len(raw) == 64 else None
 
 
-def _maven_base(namespace: str | None, name: str, version: str) -> str | None:
-    """The address of a release's files, without the ending."""
-    if not namespace:
-        return None
+def maven_addresses(namespace: str | None, name: str, version: str) -> list[str]:
+    """Where a release's files can be, without the ending, in the order to ask. A ``-SNAPSHOT`` is nowhere."""
+    if not namespace or version.endswith("-SNAPSHOT"):
+        return []
+    path = f"{'/'.join(_seg(p) for p in namespace.split('.'))}/{_seg(name)}/{_seg(version)}/{_seg(name)}-{_seg(version)}"
     google = _GOOGLE_GROUPS.fullmatch(namespace) is not None
-    host = "https://dl.google.com/android/maven2/" if google else "https://repo1.maven.org/maven2/"
-    group = "/".join(_seg(p) for p in namespace.split("."))
-    return f"{host}{group}/{_seg(name)}/{_seg(version)}/{_seg(name)}-{_seg(version)}"
+    return [*([f"https://dl.google.com/android/maven2/{path}"] if google else []), f"https://repo1.maven.org/maven2/{path}"]
+
+
+def _inherited_license(root: Any, http: _Asker) -> list[str]:
+    """The licence of the nearest parent that states one, as Maven gives it to a package that states none."""
+    for _ in range(_MAX_PARENTS):
+        parent = root.find("{*}parent")
+        group, name, version = (_text(parent, tag) for tag in ("groupId", "artifactId", "version"))
+        if not group or not name or not version or not re.fullmatch(r"[\w.+-]+", f"{group}{name}{version}"):
+            return []
+        for base in maven_addresses(group, name, version):
+            text = http.get(f"{base}.pom", accept_json=False)
+            if (root := _xml(text) if isinstance(text, str) else None) is not None:
+                break
+        if root is None:
+            return []
+        if found := _pom_licenses(root):
+            return found
+    return []
+
+
+def _pom_licenses(root: Any) -> list[str]:
+    return [n for lic in root.iterfind("{*}licenses/{*}license") if (n := _text(lic, "name"))]
 
 
 def _maven(facts: PackageFacts, namespace: str | None, name: str, version: str, http: _Asker, needs: set[str]) -> None:
-    base = _maven_base(namespace, name, version)
-    if base is None:
+    bases = maven_addresses(namespace, name, version)
+    if not bases:
         return
-    google = base.startswith("https://dl.google.com/")
-    root = None
-    if google or "supplier" in needs or ("license" in needs and not facts.licenses):
+    base, root = bases[0], None
+    if len(bases) > 1 or "supplier" in needs or ("license" in needs and not facts.licenses):
         path = base.split("/maven2/", 1)[1]
-        for base in (base, *(f"{feed.rstrip('/')}/{path}" for feed in http.feeds)):
+        for base in (*bases, *(f"{feed.rstrip('/')}/{path}" for feed in http.feeds)):
             text = http.get(f"{base}.pom", accept_json=False)
             root = _xml(text) if isinstance(text, str) else None
             if root is not None:
                 break
+    google = base.startswith("https://dl.google.com/")
     if root is not None:
         host = urlparse(base).hostname or ""
         facts.sources.append({"dl.google.com": "Google Maven", "repo1.maven.org": "Maven Central"}.get(host, host))
@@ -703,8 +778,7 @@ def _maven(facts: PackageFacts, namespace: str | None, name: str, version: str, 
         facts.authors = developers[:20]
         facts.supplier = (organization or ", ".join(developers[:5]) or ("Google" if google else ""))[:_MAX_TEXT] or None
         if not facts.licenses:
-            names = [n for lic in root.iterfind("{*}licenses/{*}license") if (n := _text(lic, "name"))]
-            facts.licenses = names[:1]
+            facts.licenses = (_pom_licenses(root) or _inherited_license(root, http))[:1]
     if "hash" in needs:
         packaging = _text(root, "packaging") if root is not None else None
         archive = "aar" if packaging == "aar" else "jar"
@@ -725,10 +799,10 @@ def _npm(facts: PackageFacts, namespace: str | None, name: str, version: str, ht
     facts.sources.append("npmjs.org")
     stated = _npm_licenses(data)
     # Anything that is not SPDX is left to deps.dev, which may know the id.
-    if len(stated) == 1 and stated[0].upper() not in ("NONE", "NOASSERTION") and is_valid_spdx_license(stated[0]):
+    if not facts.licenses and len(stated) == 1 and stated[0].upper() not in ("NONE", "NOASSERTION") and is_valid_spdx_license(stated[0]):
         facts.licenses = stated
     repository = data.get("repository")
-    facts.source_repo = repository_url(repository.get("url") if isinstance(repository, dict) else repository)
+    facts.source_repo = facts.source_repo or repository_url(repository.get("url") if isinstance(repository, dict) else repository)
     author = data.get("author")
     author_name = author.get("name") if isinstance(author, dict) else author if isinstance(author, str) else None
     maintainers = [
@@ -736,9 +810,10 @@ def _npm(facts: PackageFacts, namespace: str | None, name: str, version: str, ht
     ]
     if isinstance(author_name, str) and author_name.strip():
         facts.authors = [re.sub(r"\s*[<(].*$", "", author_name).strip()[:_MAX_TEXT]]
-    facts.supplier = (facts.authors[0] if facts.authors else ", ".join(maintainers[:5])) or None
-    if not facts.authors:
-        facts.supplier_source = SOURCE_REGISTRY_MAINTAINERS
+    if facts.supplier is None:
+        facts.supplier = (facts.authors[0] if facts.authors else ", ".join(maintainers[:5])) or None
+        if not facts.authors:
+            facts.supplier_source = SOURCE_REGISTRY_MAINTAINERS
     integrity = (data.get("dist") or {}).get("integrity") if isinstance(data.get("dist"), dict) else None
     if isinstance(integrity, str) and integrity.startswith("sha512-"):
         import binascii

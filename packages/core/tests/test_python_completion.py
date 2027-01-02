@@ -11,6 +11,7 @@ from sbombox_core import load
 from sbombox_core.enrich.pypi_metadata import metadata_license, metadata_people, sdist_sha256
 from sbombox_core.generate import generate_with_report, missing_lockfiles, plan_generators
 from sbombox_core.generate import python as py
+from sbombox_core.generate.complete import complete_sbom
 from sbombox_core.generate.python import (
     complete_python_sbom,
     find_uv_project,
@@ -428,3 +429,51 @@ def test_uv_fallback_export_keeps_hashes_and_targets_the_member(tmp_path: Path) 
     assert "--no-hashes" not in seen["cmd"]
     assert seen["cmd"][seen["cmd"].index("--package") + 1] == "app"
     assert seen["cwd"] == root.resolve()
+
+
+def _member_that_needs_more(root: Path) -> Path:
+    """A workspace member whose ``uv.lock`` is two folders up and has older versions than PyPI."""
+    package = lambda name, version, source, more="": f'[[package]]\nname = "{name}"\nversion = "{version}"\nsource = {{ {source} }}\n{more}\n'  # noqa: E731
+    public = 'registry = "https://pypi.org/simple"'
+    (root / "pyproject.toml").write_text('[tool.uv.workspace]\nmembers = ["packages/*"]\n')
+    (root / "uv.lock").write_text("version = 1\n" + "".join([
+        package("app", "1.0", 'editable = "packages/app"', 'dependencies = [{ name = "secret-lib" }, { name = "web" }]'),
+        package("secret-lib", "1.0", 'editable = "packages/lib"'),
+        package("web", "1.0", public, 'dependencies = [{ name = "inner" }]'), package("inner", "1.0", public),
+    ]))  # fmt: skip
+    for folder, name, needs in (("app", "app", '"web>=1", "secret-lib>=1"'), ("lib", "secret-lib", "")):
+        member = root / "packages" / folder
+        member.mkdir(parents=True)
+        (member / "pyproject.toml").write_text(
+            f'[project]\nname = "{name}"\nversion = "1.0"\ndependencies = [{needs}]\noptional-dependencies.dev = ["tester"]\n'
+            '[tool.uv.sources]\nsecret-lib = { workspace = true }\n'
+        )
+    return root / "packages" / "app"
+
+
+_NEWER = {
+    "https://pypi.org/pypi/web/json": _pypi({"name": "web", "version": "1.5", "requires_dist": ["inner"]}),
+    "https://pypi.org/pypi/inner/json": _pypi({"name": "inner", "version": "1.9"}),
+}
+
+
+@pytest.mark.parametrize("root", [
+    {"type": "library", "name": "app", "version": "1.0", "properties": [{"name": "uv:package:is_project_root", "value": "true"}]},  # uv export
+    None,  # cyclonedx-py, from what uv exported
+])  # fmt: skip
+def test_a_member_is_listed_in_the_versions_of_the_lock_above_it_only(tmp_path: Path, root: dict | None) -> None:
+    member, seen = _member_that_needs_more(tmp_path), []
+    purls = [{"type": "library", "name": n, "version": "1.0", "purl": f"pkg:pypi/{n}@1.0"} for n in ("web", "inner")]
+    sbom = _sbom([*purls, {"type": "library", "name": "secret-lib", "version": "1.0"}], root)
+    complete_sbom(sbom, member, ["pypi"], registry=True, client=_client(_NEWER, seen))
+    assert sorted((c.name, c.version) for c in sbom.components) == [("inner", "1.0"), ("secret-lib", "1.0"), ("web", "1.0")]
+    assert not any("secret" in url for url in seen)
+
+
+def test_a_member_is_read_from_its_manifest_when_nothing_read_the_lock_above_it(tmp_path: Path) -> None:
+    member, seen = _member_that_needs_more(tmp_path), []
+    sbom = _sbom([])
+    complete_sbom(sbom, member, ["pypi"], registry=True, client=_client(_NEWER, seen))
+    listed = {c.name for c in sbom.components}
+    assert "web" in listed and "tester" not in listed
+    assert not any("secret" in url for url in seen)

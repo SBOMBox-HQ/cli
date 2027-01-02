@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from sbombox_core.generate.development import is_for_a_group
 from sbombox_core.generate.formats.listing import Listing, exact_version, file_in, sha256
 from sbombox_core.generate.lockfiles import (
     MAX_MANIFEST_BYTES,
@@ -630,7 +631,7 @@ def conda_environment(path: Path) -> Listing | None:
     return found.finish() if found.components else None
 
 
-def pip_requirement(found: Listing, line: str, *, optional: bool = False) -> None:
+def pip_requirement(found: Listing, line: str, *, optional: bool = False, development: bool = False) -> None:
     """One line of a requirements file."""
     line = re.sub(r"\s+#.*", "", line).strip()
     if m := re.match(r"(?:-e\s+)?(?:([\w.-]+)(?:\[[^\]]*\])?\s*@\s*)?git\+(\S+)", line):
@@ -638,11 +639,13 @@ def pip_requirement(found: Listing, line: str, *, optional: bool = False) -> Non
         head, at, ref = address.rpartition("@")
         url, revision = (head, ref) if at and "/" not in ref else (address, None)
         egg = re.search(r"egg=([\w.-]+)", more)
-        found.repository(url, revision, name=m[1] or (egg[1] if egg else None), direct=True, optional=optional)
-    elif m := re.match(r"([A-Za-z0-9][\w.-]*)(?:\[[^\]]*\])?\s*([^;#]*)", line):
-        exact = re.fullmatch(r"={2,3}\s*([\w.!+-]+)", m[2].strip())
-        found.package("pypi", m[1], exact[1] if exact else None, wanted=m[2].strip() or "*", direct=True,
-                      optional=optional)  # fmt: skip
+        found.repository(url, revision, name=m[1] or (egg[1] if egg else None), direct=True, optional=optional, development=development)
+    elif m := re.match(r"([A-Za-z0-9][\w.-]*)(?:\[([^\]]*)\])?\s*([^;#]*)", line):
+        exact = re.fullmatch(r"={2,3}\s*([\w.!+-]+)", m[3].strip())
+        found.package("pypi", m[1], exact[1] if exact else None, wanted=m[3].strip() or "*", direct=True,
+                      optional=optional, development=development)  # fmt: skip
+        if m[2] and not development:
+            found.ask_for("pypi", m[1], m[2].split(","))
 
 
 def pylock(path: Path) -> Listing | None:
@@ -656,11 +659,11 @@ def pylock(path: Path) -> Listing | None:
             continue
         files = [*_tables(entry.get("wheels")), _dict(entry.get("sdist")), _dict(entry.get("archive"))]
         digests = [d for f in files if (d := _dict(f.get("hashes")).get("sha256"))]
-        repository = _dict(entry.get("vcs"))
+        repository, development = _dict(entry.get("vcs")), is_for_a_group(entry.get("marker"))
         if url := _str(repository.get("url")):
-            found.repository(url, _str(repository.get("commit-id")), name=name, version=version)
+            found.repository(url, _str(repository.get("commit-id")), name=name, version=version, development=development)
         elif version:
-            found.package("pypi", name, version, hashes=sha256(digests[0]) if len(digests) == 1 else [])
+            found.package("pypi", name, version, hashes=sha256(digests[0]) if len(digests) == 1 else [], development=development)
         for other in _tables(entry.get("dependencies")):
             found.link(name, str(other.get("name")))
     return found.finish() if found.components else None

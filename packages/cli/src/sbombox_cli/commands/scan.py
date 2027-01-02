@@ -112,13 +112,15 @@ def _packages(target: Path, image: str | None, platform: str | None, cache: Any)
     """The SBOM to scan, and which of its packages must not be asked about."""
     from sbombox_core import load
     from sbombox_core.generate import detect_ecosystem, generate_with_report
+    from sbombox_core.generate.complete import know_public_packages
     from sbombox_core.generate.sources import PackageSources, ProjectFiles
 
     from sbombox_cli.commands.generate import describe_generation
-    from sbombox_cli.config import private_packages
+    from sbombox_cli.config import private_packages, states_no_dependencies
 
     folder = target.resolve() if target.is_dir() else Path.cwd()
     private = private_packages(Path.cwd(), folder)
+    none = states_no_dependencies(Path.cwd(), folder)
     try:
         if image:
             from sbombox_core.generate.image import generate_image
@@ -126,21 +128,23 @@ def _packages(target: Path, image: str | None, platform: str | None, cache: Any)
             sbom = generate_image(image, platform=platform).sbom
         elif target.is_dir():
             made = generate_with_report(
-                folder, detect_ecosystem(folder), enrich=True, cache=cache, private_packages=private, facts=False
+                folder, detect_ecosystem(folder), enrich=True, cache=cache, private_packages=private, facts=False,
+                no_dependencies=none,
             )
-            describe_generation(notes, made, facts=False)
+            describe_generation(notes, made, facts=False, no_dependencies=none)
             return made.sbom, (made.sources or PackageSources(ProjectFiles(folder), private)).withheld_component
         else:
             sbom = load(target.read_bytes())
     except Exception as exc:  # noqa: BLE001 - whatever failed, the user needs its message
         _stop(f"Could not read the packages: {exc}", 4)
-    # Beside its project, an SBOM's private packages can be told from the project's own settings.
-    if not image and detect_ecosystem(folder) != ["generic"]:
-        return sbom, PackageSources(ProjectFiles(folder), private).withheld_component
     import tempfile
 
     with tempfile.TemporaryDirectory() as empty:
-        return sbom, PackageSources(ProjectFiles(Path(empty)), private).withheld_component
+        # Beside its project, an SBOM's private packages can be told from the project's own settings.
+        beside = not image and detect_ecosystem(folder) != ["generic"]
+        sources = PackageSources(ProjectFiles(folder if beside else Path(empty)), private)
+        know_public_packages(sbom, sources)
+        return sbom, sources.withheld_component
 
 
 def _fails(finding: Finding, level: str, levels: tuple[str, ...]) -> bool:
@@ -180,6 +184,11 @@ def _table(out: Console, result: ScanResult, ignored: int, everything: bool) -> 
     counts = ", ".join(f"{n} {level.lower()}" for level, n in result.count().items())
     found = len(result.findings)
     exploited = sum(f.exploited for f in result.findings)
+    if not (result.checked or result.unchecked or found):
+        out.print("Nothing to check: no packages were found.")
+        for problem in result.problems:
+            out.print(f"[yellow]Incomplete:[/yellow] {escape(problem)}.")
+        return
     out.print(
         f"{result.checked} package{'' if result.checked == 1 else 's'} checked: "
         + (f"[bold]{found} known vulnerabilit{'y' if found == 1 else 'ies'}[/bold] ({counts})." if found else "no known vulnerabilities.")
@@ -206,7 +215,7 @@ def _report(name: str, result: ScanResult, ignored: int) -> dict[str, Any]:
         },
         "vulnerabilities": [
             {
-                "id": f.id, "aliases": f.aliases, "severity": f.level.lower(), "score": f.score, "exploited": f.exploited,
+                "id": f.id, "aliases": f.aliases, "covers": f.covers, "severity": f.level.lower(), "score": f.score, "exploited": f.exploited,
                 "package": f.package, "version": f.version, "purl": f.purl, "fixed_in": f.fixed or None,
                 "summary": f.summary, "url": f.url,
             }

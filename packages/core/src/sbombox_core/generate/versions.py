@@ -9,6 +9,7 @@ come from a public one.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -44,6 +45,8 @@ class Release:
     when: datetime | None = None
     #: What the build tool takes only when asked for by name: deprecated, yanked or retired.
     withdrawn: bool = field(default=False)
+    #: Whether the registry gives it to those who name no version, which npm then prefers to a newer one.
+    latest: bool = field(default=False)
 
 
 # ------------------------------------------------------------------ ranges
@@ -230,6 +233,8 @@ def choose(purl_type: str, wanted: str | None, published: Iterable[Release], as_
         fitting,
     ):
         if some:
+            if as_of is None and purl_type == "npm" and (latest := next((r for r in some if r.latest), None)):
+                return latest.version
             return max(some, key=lambda r: (_order(purl_type)(r.version), r.version)).version
     return None
 
@@ -266,11 +271,57 @@ def _deps_dev(system: str) -> Callable[..., list[Release]]:
         full = f"{namespace}/{name}" if namespace else name
         data = _dict(http(f"https://api.deps.dev/v3alpha/systems/{system}/packages/{quote(full, safe='')}"))
         return [
-            Release(str(_dict(v.get("versionKey")).get("version")), _when(v.get("publishedAt")), bool(v.get("isDeprecated")))
+            Release(str(_dict(v.get("versionKey")).get("version")), _when(v.get("publishedAt")), bool(v.get("isDeprecated")), bool(v.get("isDefault")))
             for v in map(_dict, _list(data.get("versions")))
         ]
 
     return ask
+
+
+def _npm_registry(namespace: str | None, name: str, http: Ask) -> list[Release]:
+    data = _dict(http(f"https://registry.npmjs.org/{quote(f'{namespace}/{name}' if namespace else name, safe='@')}"))
+    times, latest = _dict(data.get("time")), _dict(data.get("dist-tags")).get("latest")
+    return [Release(str(v), _when(times.get(v)), bool(_dict(m).get("deprecated")), v == latest) for v, m in _dict(data.get("versions")).items()]
+
+
+def _pypi_registry(namespace: str | None, name: str, http: Ask) -> list[Release]:
+    found = []
+    for version, files in _dict(_dict(http(f"https://pypi.org/pypi/{_seg(name)}/json")).get("releases")).items():
+        entries = [_dict(f) for f in _list(files)]
+        if entries:
+            found.append(Release(str(version), _when(entries[0].get("upload_time_iso_8601")), all(f.get("yanked") is True for f in entries)))
+    return found
+
+
+def crates_index(name: str) -> str:
+    """The file of Cargo's own index that has every release of a crate, one to a line."""
+    short = name.lower()
+    folder = {1: "1", 2: "2", 3: f"3/{short[:1]}"}.get(len(short), f"{short[:2]}/{short[2:4]}")
+    return f"https://index.crates.io/{folder}/{_seg(short)}"
+
+
+def _crates(namespace: str | None, name: str, http: Ask) -> list[Release]:
+    text = http(crates_index(name), accept_json=False)
+    found = []
+    for line in text.splitlines() if isinstance(text, str) else []:
+        try:
+            entry = _dict(json.loads(line))
+        except ValueError:
+            continue
+        found.append(Release(str(entry.get("vers")), _when(entry.get("pubtime")), bool(entry.get("yanked"))))
+    return found
+
+
+def _rubygems(namespace: str | None, name: str, http: Ask) -> list[Release]:
+    """From the index Bundler reads, where a release has a line for each system it is built for."""
+    text = http(f"https://rubygems.org/info/{_seg(name)}", accept_json=False)
+    found: dict[str, Release] = {}
+    for line in text.splitlines() if isinstance(text, str) else []:
+        version = re.match(r"\d[\w.]*", line)
+        if version:
+            when = re.search(r"\bcreated_at:([\dTZ:.+-]+)", line)
+            found.setdefault(version[0], Release(version[0], _when(when[1]) if when else None))
+    return list(found.values())
 
 
 def _hackage(namespace: str | None, name: str, http: Ask) -> list[Release]:
@@ -290,6 +341,21 @@ def _cran(namespace: str | None, name: str, http: Ask) -> list[Release]:
     data = _dict(http(f"https://crandb.r-pkg.org/{_seg(name)}/all"))
     times = _dict(data.get("timeline"))
     return [Release(v, _when(times.get(v))) for v in _dict(data.get("versions"))]
+
+
+def dart_requirements(name: str, version: str, http: RegistryClient, cache: LookupCache | None) -> list[str] | None:
+    """The names of the packages a release on pub.dev needs; ``None`` when it did not say."""
+    key = f"pubspec//{name}@{version}"
+    kept = cache.get(key) if cache is not None else None
+    if kept is not None and isinstance(kept.get("dependencies"), list):
+        return [str(n) for n in kept["dependencies"]]
+    data = _dict(http.fetch(f"https://pub.dev/api/packages/{_seg(name)}/versions/{quote(version, safe='')}").value)
+    if not isinstance(data.get("pubspec"), dict):
+        return None
+    needs = [str(n) for n in _dict(data["pubspec"].get("dependencies"))]
+    if cache is not None:
+        cache.put(key, {"dependencies": needs})
+    return needs
 
 
 def _pub(namespace: str | None, name: str, http: Ask) -> list[Release]:
@@ -393,11 +459,15 @@ def _brew(namespace: str | None, name: str, http: Ask) -> list[Release]:
 
 #: purl type -> what lists the releases of a package.
 ASKED: dict[str, Callable[..., list[Release]]] = {
-    "pypi": _deps_dev("pypi"), "npm": _deps_dev("npm"), "cargo": _deps_dev("cargo"), "gem": _deps_dev("rubygems"),
+    "pypi": _deps_dev("pypi"), "npm": _deps_dev("npm"), "cargo": _crates, "gem": _rubygems,
     "hackage": _hackage, "julia": _julia, "cran": _cran, "pub": _pub, "composer": _composer, "hex": _hex,
     "cocoapods": _cocoapods, "terraform": _terraform, "opam": _opam, "luarocks": _luarocks, "swift": _swift_tags,
     "bower": _bower, "brew": _brew, "golang": _deps_dev("go"),
 }  # fmt: skip
+
+
+#: Asked when the first source did not answer.
+_INSTEAD: dict[str, Callable[..., list[Release]]] = {"npm": _npm_registry, "pypi": _pypi_registry}
 
 
 def releases(
@@ -409,7 +479,7 @@ def releases(
     key = f"versions/{purl_type}/{namespace or ''}/{name}"
     stored = cache.get(key) if cache is not None else None
     if stored is not None and isinstance(stored.get("versions"), list):
-        return [Release(str(v[0]), _when(v[1]), bool(v[2])) for v in stored["versions"] if isinstance(v, list) and len(v) == 3]
+        return [Release(str(v[0]), _when(v[1]), bool(v[2]), len(v) == 4 and bool(v[3])) for v in stored["versions"] if isinstance(v, list) and len(v) in (3, 4)]
     final = True
 
     def http(url: str, *, accept_json: bool = True) -> Any:
@@ -419,9 +489,12 @@ def releases(
         return answer.value
 
     found = _elm(namespace or "", name, http) if purl_type == "github" else ASKED[purl_type](namespace, name, http)
+    if not final and not found and purl_type in _INSTEAD:
+        final = True
+        found = _INSTEAD[purl_type](namespace, name, http)
     found = [r for r in found[:_MAX_NAMES] if re.fullmatch(r"[\w.+~:-]{1,100}", r.version) and re.search(r"\d", r.version)]
     if cache is not None and final and found:
-        cache.put(key, {"versions": [[r.version, r.when.isoformat() if r.when else None, r.withdrawn] for r in found]}, max_age=GAP_AGE)
+        cache.put(key, {"versions": [[r.version, r.when.isoformat() if r.when else None, r.withdrawn, *([True] if r.latest else [])] for r in found]}, max_age=GAP_AGE)
     return found
 
 

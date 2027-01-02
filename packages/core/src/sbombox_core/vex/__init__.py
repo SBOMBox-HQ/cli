@@ -1,6 +1,6 @@
 """VEX (Vulnerability Exploitability eXchange) read/write.
 
-Reads CycloneDX VEX and OpenVEX documents; writes CycloneDX VEX and CSAF 2.0.
+Reads and writes CycloneDX VEX, OpenVEX and CSAF 2.0 VEX documents.
 
 Statements are stored in the OpenVEX vocabulary (see
 :class:`~sbombox_core.model.vex.VexStatement`). CycloneDX uses different words
@@ -19,13 +19,28 @@ Usage::
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import quote, unquote
 
 from pydantic import ValidationError
 
 from sbombox_core.model.vex import VexStatement, VexStatus
+from sbombox_core.vex.notes import (
+    AFFECTED,
+    CDX_JUSTIFICATIONS,
+    CDX_RESPONSES,
+    NOT_AFFECTED,
+    OPENVEX_JUSTIFICATIONS,
+    RESPONSE_TEXT,
+    current,
+    extra_lines,
+    is_filler,
+    take_extra_lines,
+)
 
 __all__ = [
     "CDX_JUSTIFICATIONS",
@@ -37,6 +52,7 @@ __all__ = [
     "parse_vex_statements",
     "vex_to_csaf",
     "vex_to_cyclonedx",
+    "vex_to_openvex",
 ]
 
 # --------------------------------------------------------- crosswalks
@@ -62,28 +78,6 @@ _CDX_TO_STATUS: dict[str, VexStatus] = {
     "in_triage": VexStatus.UNDER_INVESTIGATION,
 }
 
-#: Every ``analysis.justification`` value CycloneDX 1.5 and 1.6 allow.
-CDX_JUSTIFICATIONS: frozenset[str] = frozenset({
-    "code_not_present",
-    "code_not_reachable",
-    "requires_configuration",
-    "requires_dependency",
-    "requires_environment",
-    "protected_by_compiler",
-    "protected_at_runtime",
-    "protected_at_perimeter",
-    "protected_by_mitigating_control",
-})
-
-#: Every ``analysis.response`` value CycloneDX 1.5 and 1.6 allow.
-CDX_RESPONSES: frozenset[str] = frozenset({
-    "can_not_fix",
-    "will_not_fix",
-    "update",
-    "rollback",
-    "workaround_available",
-})
-
 #: OpenVEX justification -> CycloneDX justification.
 _JUSTIFICATION_TO_CDX: dict[str, str] = {
     "component_not_present": "code_not_present",
@@ -102,6 +96,12 @@ _CDX_TO_JUSTIFICATION: dict[str, str] = {
     "requires_environment": "vulnerable_code_cannot_be_controlled_by_adversary",
     "protected_by_mitigating_control": "inline_mitigations_already_exist",
 }
+
+
+#: Properties of a CycloneDX vulnerability for what the format has no field for: until when a statement
+#: counts, and the one release of the product it is about.
+_EXPIRES = "sbombox:vex:expires_at"
+_RELEASE = "sbombox:vex:release"
 
 
 def _norm(value: Any) -> str:
@@ -158,11 +158,9 @@ def vex_to_cyclonedx(
         products = stmt.products or ([bom_ref] if bom_ref else [])
         if products:
             vuln["affects"] = [{"ref": product} for product in products]
-        if stmt.expires_at:
-            vuln["properties"] = [{
-                "name": "sbombox:vex:expires_at",
-                "value": stmt.expires_at.isoformat(),
-            }]
+        properties = {_EXPIRES: stmt.expires_at.isoformat() if stmt.expires_at else None, _RELEASE: stmt.product_version}
+        if any(properties.values()):
+            vuln["properties"] = [{"name": name, "value": value} for name, value in properties.items() if value]
         vulnerabilities.append(vuln)
 
     return {
@@ -188,6 +186,69 @@ def vex_to_csaf(statements: list[VexStatement], **kwargs: Any) -> dict[str, Any]
     return _build(statements, **kwargs)
 
 
+def vex_to_openvex(
+    statements: list[VexStatement],
+    *,
+    product: str = "pkg:generic/product",
+    author: str = "Unknown author",
+) -> dict[str, Any]:
+    """Convert VEX statements to an OpenVEX 0.2.0 document.
+
+    Args:
+        statements: List of VEX statements. Expired ones are left out, as OpenVEX has no expiry date.
+        product: Package URL, without a version unless there is only one, of the product the statements apply to.
+        author: Who makes the statements.
+    """
+    entries: list[dict[str, Any]] = []
+    now = datetime.now(UTC)
+    for stmt in current(statements, now):
+        if not stmt.vulnerability_id:
+            continue
+        subject: dict[str, Any] = {"@id": f"{product}@{quote(stmt.product_version, safe='')}" if stmt.product_version else product}
+        if stmt.products:  # a set: OpenVEX refuses one listed twice
+            subject["subcomponents"] = [{"@id": ref} for ref in dict.fromkeys(stmt.products)]
+        entry: dict[str, Any] = {
+            "vulnerability": {"name": stmt.vulnerability_id},
+            "products": [subject],
+            "status": stmt.status.value,
+        }
+        if stmt.timestamp:
+            entry["timestamp"] = _iso(stmt.timestamp)
+        justification = _norm(stmt.justification) if stmt.status == VexStatus.NOT_AFFECTED else ""
+        justification = _CDX_TO_JUSTIFICATION.get(justification, justification)
+        responses = [r for r in (_norm(r) for r in stmt.response) if r in CDX_RESPONSES]
+        details = (stmt.details or "").strip()
+        other = justification if justification in CDX_JUSTIFICATIONS else None
+        notes = extra_lines(justification=other, response=responses, until=stmt.expires_at)
+        if stmt.status == VexStatus.NOT_AFFECTED:
+            if justification in OPENVEX_JUSTIFICATIONS:
+                entry["justification"] = justification
+            if details or "justification" not in entry:
+                entry["impact_statement"] = details or NOT_AFFECTED
+        elif stmt.status == VexStatus.AFFECTED:
+            entry["action_statement"] = details or " ".join(RESPONSE_TEXT[r] for r in responses) or AFFECTED
+        elif details:
+            notes = "\n\n".join(filter(None, (details, notes)))
+        if notes:
+            entry["status_notes"] = notes
+        if entry not in entries:
+            entries.append(entry)
+    digest = hashlib.sha256(json.dumps([product, author, entries], sort_keys=True).encode()).hexdigest()
+    return {
+        "@context": "https://openvex.dev/ns/v0.2.0",
+        "@id": f"https://sbombox.com/vex/{digest}",
+        "author": author,
+        "timestamp": _iso(now),
+        "version": 1,
+        "tooling": "SBOMBox (https://sbombox.com)",
+        "statements": entries,
+    }
+
+
+def _iso(value: datetime) -> str:
+    return (value if value.tzinfo else value.replace(tzinfo=UTC)).astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
 # --------------------------------------------------------- read
 
 
@@ -203,7 +264,7 @@ class VexParseError(ValueError):
 class VexDocument:
     """The statements read from one VEX document."""
 
-    format: str  # "cyclonedx" or "openvex"
+    format: str  # "cyclonedx", "openvex" or "csaf"
     statements: list[VexStatement] = field(default_factory=list)
     #: Entries that carry no decision (a CycloneDX vulnerability with no
     #: ``analysis.state``). They are findings, not VEX statements.
@@ -238,15 +299,8 @@ def _cdx_statement(vuln: dict[str, Any], status: VexStatus) -> VexStatement:
     if _norm(analysis.get("state")) == "false_positive" and not justification:
         # A false positive means the scanner matched the wrong component.
         justification = "component_not_present"
-    properties = vuln.get("properties") or []
-    expires_at = next(
-        (
-            prop.get("value")
-            for prop in properties
-            if isinstance(prop, dict) and prop.get("name") == "sbombox:vex:expires_at"
-        ),
-        None,
-    )
+    properties = {str(p.get("name")): p.get("value") for p in reversed(vuln.get("properties") or []) if isinstance(p, dict)}
+    release = properties.get(_RELEASE)
     return VexStatement(
         vulnerability_id=str(vuln.get("id") or "").strip(),
         status=status,
@@ -254,7 +308,8 @@ def _cdx_statement(vuln: dict[str, Any], status: VexStatus) -> VexStatement:
         response=analysis.get("response") or [],
         details=analysis.get("detail") or None,
         timestamp=analysis.get("lastUpdated") or None,
-        expires_at=expires_at,
+        expires_at=properties.get(_EXPIRES),
+        product_version=str(release) if release else None,
         products=[
             str(affect.get("ref") or "").strip()
             for affect in (vuln.get("affects") or [])
@@ -309,6 +364,7 @@ def parse_openvex(data: dict[str, Any]) -> list[VexStatement]:
         raise VexParseError(["This OpenVEX file has no 'statements' list."])
     statements: list[VexStatement] = []
     errors: list[str] = []
+    own = str(data.get("tooling") or "").startswith("SBOMBox")
     for index, item in enumerate(raw):
         label = f"statements[{index}]"
         if not isinstance(item, dict):
@@ -323,20 +379,29 @@ def parse_openvex(data: dict[str, Any]) -> list[VexStatement]:
         if not vuln_id:
             errors.append(f"{label}: missing 'vulnerability'.")
             continue
-        details = "\n\n".join(
+        details, extra = take_extra_lines("\n\n".join(
             text.strip()
             for text in (item.get("impact_statement"), item.get("action_statement"), item.get("status_notes"))
             if isinstance(text, str) and text.strip()
-        )
+        ))
+        if own and (is_filler(details) or details == " ".join(RESPONSE_TEXT[r] for r in extra.get("response", ()))):
+            details = ""
+        try:
+            products, version = _openvex_products(item.get("products"), own=own)
+        except ValueError as exc:
+            errors.append(f"{label} ({vuln_id}): {exc}")
+            continue
         try:
             stmt = VexStatement(
                 vulnerability_id=vuln_id,
                 status=item.get("status"),
-                justification=item.get("justification") or None,
+                justification=item.get("justification") or extra.get("justification"),
+                response=extra.get("response"),
                 details=details or None,
                 timestamp=item.get("timestamp") or data.get("timestamp") or None,
-                expires_at=item.get("expires_at") or item.get("expires") or None,
-                products=item.get("products") or [],
+                expires_at=item.get("expires_at") or item.get("expires") or extra.get("expires_at"),
+                products=products,
+                product_version=version,
             )
         except ValidationError:
             errors.append(
@@ -352,26 +417,65 @@ def parse_openvex(data: dict[str, Any]) -> list[VexStatement]:
     return statements
 
 
+def _openvex_products(value: Any, *, own: bool) -> tuple[list[str], str | None]:
+    """The packages a statement is about: a product's subcomponents where it names some, the product itself otherwise.
+
+    In a file SBOMBox wrote (``own``) the product is the project, so naming no subcomponents means all of it,
+    and its version is the release the statement was made for, which comes second.
+    """
+
+    def ref(item: Any) -> str:
+        if isinstance(item, dict):
+            known = item.get("identifiers")
+            item = item.get("@id") or item.get("id") or (known.get("purl") if isinstance(known, dict) else "")
+        return item.strip() if isinstance(item, str) else ""
+
+    found: dict[str, None] = {}
+    versions: set[str | None] = set()
+    whole = False
+    for item in value if isinstance(value, list) else [value] if value else []:
+        parts = item.get("subcomponents") if isinstance(item, dict) else None
+        if own:
+            versions.add(unquote(ref(item).split("?")[0].rpartition("/")[2].partition("@")[2]) or None)
+            if not parts:
+                whole = True
+                continue
+        for part in parts if isinstance(parts, list) and parts else [item]:
+            if not (name := ref(part)):
+                # Taken as "every product", it would apply to far more than was said.
+                raise ValueError("a product has no '@id' or package URL.")
+            found[name] = None
+    if len(versions) > 1:
+        raise ValueError("it is about several releases at once. Give each its own statement.")
+    return [] if whole else list(found), next(iter(versions), None)
+
+
 def parse_vex_document(data: Any) -> VexDocument:
     """Detect the format of a VEX document and read every statement in it.
 
     Strict: any entry that cannot be read raises, listing every problem, so a
     caller can reject the whole file rather than import part of it.
 
-    Supports CycloneDX VEX (1.4 to 1.6, standalone or embedded in an SBOM) and
-    OpenVEX.
+    Supports CycloneDX VEX (1.4 to 1.6, standalone or embedded in an SBOM),
+    OpenVEX and CSAF 2.0 VEX.
 
     Raises:
         VexParseError: if the format is unknown or any statement is invalid.
     """
     if not isinstance(data, dict):
         raise VexParseError(["Expected a JSON object at the top level."])
+    document = data.get("document")
+    if isinstance(document, dict) and "category" in document:
+        if document["category"] != "csaf_vex":
+            raise VexParseError([
+                f"This CSAF file is a '{document['category']}', not VEX. Upload one whose category is 'csaf_vex'."
+            ])
+        from sbombox_core.vex.csaf_reader import parse_csaf_vex
+
+        return VexDocument(format="csaf", statements=parse_csaf_vex(data))
     context = str(data.get("@context") or "")
     if "openvex" in context.lower() or ("statements" in data and "vulnerabilities" not in data):
         return VexDocument(format="openvex", statements=parse_openvex(data))
     if data.get("bomFormat") == "CycloneDX" or "vulnerabilities" in data:
         return _parse_cyclonedx(data)
-    document = data.get("document")
-    if isinstance(document, dict) and document.get("category") == "csaf_vex":
-        raise VexParseError(["CSAF VEX import is not supported yet. Convert the file to CycloneDX or OpenVEX first."])
-    raise VexParseError(["Not a recognised VEX document. Upload a CycloneDX VEX or OpenVEX JSON file."])
+    raise VexParseError(["Not a recognised VEX document. Upload a CycloneDX VEX, OpenVEX or CSAF VEX JSON file."])

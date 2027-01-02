@@ -56,6 +56,8 @@ render_report = render
 def _render_basic(result: ScoreResult | ComplianceResult) -> str:
     """Short text summary."""
     if isinstance(result, ScoreResult):
+        if not result.graded:
+            return f"SBOM Score: {_ungraded(result)}\nProfile: {result.profile or 'default'}"
         return (
             f"SBOM Score: {result.total}/10 (Grade {result.grade})\n"
             f"Categories: {len(result.categories)}\n"
@@ -71,11 +73,16 @@ def _render_basic(result: ScoreResult | ComplianceResult) -> str:
     )
 
 
+def _ungraded(result: ScoreResult) -> str:
+    reason = "it says the software has no dependencies" if result.states_no_dependencies else "it lists no components"
+    return f"not graded, as {reason}"
+
+
 def _render_detailed(result: ScoreResult | ComplianceResult) -> str:
     """Full text report."""
     lines: list[str] = []
     if isinstance(result, ScoreResult):
-        lines.append(f"SBOM Quality Score: {result.total}/10 (Grade {result.grade})")
+        lines.append(f"SBOM Quality Score: {f'{result.total}/10 (Grade {result.grade})' if result.graded else _ungraded(result)}")
         lines.append(f"Profile: {result.profile or 'default'}")
         lines.append(f"Core version: {result.core_version}")
         lines.append("")
@@ -200,6 +207,8 @@ table {{ border-collapse: collapse; width: 100%; }} th, td {{ border: 1px solid 
 
 
 def _html_score(result: ScoreResult) -> str:
+    if not result.graded:
+        return f"\n<h1>SBOM Quality Report</h1>\n<p>Not graded: {_e(_ungraded(result).removeprefix('not graded, as '))}.</p>"
     grade_class = "pass" if result.total >= 7 else ("partial" if result.total >= 4 else "fail")
     rows = ""
     for cat in result.categories:

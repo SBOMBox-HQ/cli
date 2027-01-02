@@ -36,6 +36,7 @@ from sbombox_core.errors import SbomParseError
 from sbombox_core.model.metadata import split_name_email
 from sbombox_core.model.sbom import Sbom, SbomFormat
 from sbombox_core.parse.sniff import normalize_spec_version, parse_xml_root, to_text
+from sbombox_core.util.licenses import NO_LICENSE_TEXT, OTHERS_REFERENCE, OWN_REFERENCE
 
 if TYPE_CHECKING:
     from lxml import etree
@@ -53,6 +54,9 @@ __all__ = [
     "spdx_rdf_to_dict",
     "spdx_tag_value_to_dict",
 ]
+
+#: Where the SPDX documents that SBOMBox writes have their ids.
+OUR_NAMESPACE = "https://sbombox.com/spdx/"
 
 #: Spec versions the parser is tested against.  2.x documents outside the set
 #: still parse - the vocabulary is stable - but validation flags the version.
@@ -78,6 +82,8 @@ _INVERSE_DEPENDENCY_RELATIONSHIPS = frozenset(
 
 #: SPDX values that stand for "unknown" and must not be stored as data.
 _PLACEHOLDERS = frozenset({"NOASSERTION", "NONE"})
+#: What a relationship to nothing names, in SPDX 2 and 3.
+_NONE = re.compile(r"NONE|NoneElement|https?://spdx\.org/rdf/[^\s]+/NoneElement")
 
 _LICENSE_OPERATORS = re.compile(r"\s(AND|OR|WITH)\s|[()]")
 #: Longest creator string read as a tool name and version. Real ones are short;
@@ -127,7 +133,13 @@ def parse_spdx_json(data: dict) -> Sbom:
 
     packages = [package for package in _as_list(document.get("packages")) if isinstance(package, dict)]
     described_refs = _described_refs(document)
+    ids = [_text(p.get("SPDXID")) or _text(p.get("spdxId")) or "" for p in packages]
+    ours = any(i.startswith(OUR_NAMESPACE) for i in (_text(document.get("documentNamespace")) or "", *ids[:1]))
+    if ours and len(described_refs) > 1:
+        # Written here from a plain list of packages. Other tools, such as Yocto, describe the main package first and then its sources.
+        described_refs = set()
 
+    documents = _external_documents(document)
     custom = {
         ref: entry
         for entry in _as_list(document.get("hasExtractedLicensingInfos"))
@@ -137,7 +149,7 @@ def parse_spdx_json(data: dict) -> Sbom:
     components: list[dict[str, Any]] = []
     described_component: dict[str, Any] | None = None
     for package in packages:
-        payload = _component_from_package(package, custom)
+        payload = _component_from_package(package, custom, documents)
         if payload is None:
             continue
         ref = payload.get("bom-ref")
@@ -155,6 +167,7 @@ def parse_spdx_json(data: dict) -> Sbom:
         "components": components,
         "dependencies": _build_dependencies(document, described_refs),
         "raw_data": data,
+        "states_no_dependencies": not components and _states_none(document, described_refs),
     }
 
     try:
@@ -238,7 +251,30 @@ def _build_metadata(document: dict[str, Any], described: dict[str, Any] | None) 
     }
 
 
-def _component_from_package(package: dict[str, Any], custom: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+#: As tag-value has it: ``DocumentRef-x https://example.com/x SHA1: d6a770ba38583ed4bb4525bd96e50461655d2759``.
+_EXTERNAL_DOCUMENT = re.compile(r"(DocumentRef-\S+)\s+(\S+)(?:\s+([\w-]+):\s*(\w+))?")
+
+
+def _external_documents(document: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """``DocumentRef-x`` -> the address and digest of the document it stands for."""
+    found: dict[str, dict[str, Any]] = {}
+    for entry in _as_list(document.get("externalDocumentRefs")):
+        if isinstance(entry, str) and (m := _EXTERNAL_DOCUMENT.match(entry)):
+            ref, uri, algorithm, digest = m.groups()
+        elif isinstance(entry, dict):
+            checksum = entry.get("checksum") if isinstance(entry.get("checksum"), dict) else {}
+            ref, uri = _text(entry.get("externalDocumentId")), _text(entry.get("spdxDocument"))
+            algorithm, digest = _text(checksum.get("algorithm")), _text(checksum.get("checksumValue"))
+        else:
+            continue
+        if ref and uri:
+            found[ref] = {"uri": uri, "algorithm": algorithm, "digest": digest}
+    return found
+
+
+def _component_from_package(
+    package: dict[str, Any], custom: dict[str, dict[str, Any]], documents: dict[str, dict[str, Any]]
+) -> dict[str, Any] | None:
     """Map one SPDX package onto the internal component payload.
 
     Returns ``None`` when the package has no usable name, in which case there is
@@ -261,7 +297,7 @@ def _component_from_package(package: dict[str, Any], custom: dict[str, dict[str,
         "cpe": cpe,
         "supplier": _parse_actor(package.get("supplier")),
         "author": _actor_name(package.get("originator")),
-        "licenses": _package_licenses(package, custom),
+        "licenses": _package_licenses(package, custom, documents),
         "hashes": _hashes_from_spdx(package),
         "externalReferences": external_refs,
         "properties": _package_properties(package),
@@ -409,24 +445,42 @@ def _algorithm_name(raw: str) -> str:
     return text
 
 
-def _package_licenses(package: dict[str, Any], custom: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+def _package_licenses(
+    package: dict[str, Any], custom: dict[str, dict[str, Any]], documents: dict[str, dict[str, Any]]
+) -> list[dict[str, Any]]:
     """The package's licences, saying which SPDX field they are from.
 
     A bare ``LicenseRef`` that the document gives a name becomes that name:
-    the reference means nothing outside the document.
+    the reference means nothing outside the document. What the document says
+    about its references goes with the licence, for writing them again.
     """
     concluded = _licenses_from_spdx(package.get("licenseConcluded"))
     declared = _licenses_from_spdx(package.get("licenseDeclared"))
     choices = concluded or declared
     for choice in choices:
         ref = (choice.get("license") or {}).get("id")
-        entry = custom.get(ref) if ref else None
-        name = _text(entry.get("name")) if entry else None
-        if entry and name and name.upper() not in _PLACEHOLDERS:
-            text = _text(entry.get("extractedText"))
-            choice["license"] = {"name": name, **({"text": text} if text and text != name else {})}
+        said = {r: d for r in OWN_REFERENCE.findall(ref or choice["expression"]) if (d := _definition(custom.get(r)))}
+        if said:
+            choice["references"] = said
+        if others := {d: documents[d] for d, _ in OTHERS_REFERENCE.findall(ref or choice["expression"]) if d in documents}:
+            choice["documents"] = others
+        if ref in said:
+            choice["license"] = said[ref] if "name" in said[ref] else {"id": ref, **said[ref]}
         choice["acknowledgement"] = "concluded" if concluded else "declared"
     return choices
+
+
+def _definition(entry: dict[str, Any] | None) -> dict[str, str]:
+    """The name and text a document gives one of its own licences; empty if it says it has neither."""
+    if entry is None:
+        return {}
+    name, text = _text(entry.get("name")), _text(entry.get("extractedText"))
+    found = {}
+    if name and name.upper() not in _PLACEHOLDERS:
+        found["name"] = name
+    if text and text != name and text != NO_LICENSE_TEXT and text.upper() not in _PLACEHOLDERS:
+        found["text"] = text
+    return found
 
 
 def _licenses_from_spdx(*values: Any) -> list[dict[str, Any]]:
@@ -507,7 +561,7 @@ def _build_dependencies(document: dict[str, Any], described: set[str]) -> list[d
 
         bucket = seen.setdefault(subject, set())
         for target in targets:
-            if target == subject or _is_document_ref(target):
+            if target == subject or _is_document_ref(target) or _NONE.fullmatch(target):
                 continue
             if subject in described and kind in ("CONTAINS", "CONTAINED_BY"):
                 contained.append((subject, target))
@@ -522,6 +576,16 @@ def _build_dependencies(document: dict[str, Any], described: set[str]) -> list[d
             edges.setdefault(subject, []).append(target)
 
     return [{"ref": ref, "dependsOn": depends_on} for ref, depends_on in edges.items() if depends_on]
+
+
+def _states_none(document: dict[str, Any], described: set[str]) -> bool:
+    """Whether a relationship says that the described software depends on ``NONE``."""
+    return any(
+        normalize_relationship_type(r.get("relationshipType")) == "DEPENDS_ON"
+        and _ref(r.get("spdxElementId")) in described
+        and any(_NONE.fullmatch(_ref(t)) for t in _as_list(r.get("relatedSpdxElement") or r.get("to")))
+        for r in _iter_relationships(document)
+    )
 
 
 def _iter_relationships(document: dict[str, Any]):
@@ -743,6 +807,9 @@ def _looks_like_spdx3(data: dict[str, Any]) -> bool:
 # --------------------------------------------------------------------------- #
 
 
+_RDF_DEFINITION = "ExtractedLicensingInfo"
+
+
 def spdx_rdf_to_dict(root: etree._Element) -> dict[str, Any]:
     """Rewrite an SPDX RDF/XML tree as an SPDX 2.3-shaped document."""
     document: dict[str, Any] = {}
@@ -769,6 +836,9 @@ def spdx_rdf_to_dict(root: etree._Element) -> dict[str, Any]:
                 entry = {**entry, "spdxElementId": subject}
             relationships.append(entry)
 
+    definitions = [_rdf_node(e) for e in root.iter() if isinstance(e.tag, str) and _localname(e) == _RDF_DEFINITION]
+    if definitions:  # wherever they are: often in the first package that uses one
+        document["hasExtractedLicensingInfos"] = [d for d in definitions if d.get("extractedText")]
     if packages:
         document["packages"] = packages
     if relationships:
@@ -924,6 +994,9 @@ _DOCUMENT_TAGS: dict[str, str] = {
     "ExternalDocumentRef": "externalDocumentRefs",
 }
 
+#: Tag -> SPDX 2.x JSON field, for licences the document defines.
+_LICENSE_TAGS: dict[str, str] = {"ExtractedText": "extractedText", "LicenseName": "name", "LicenseComment": "comment"}
+
 #: Tag -> SPDX 2.x JSON field, for packages.
 _PACKAGE_TAGS: dict[str, str] = {
     "SPDXID": "SPDXID",
@@ -950,8 +1023,10 @@ def spdx_tag_value_to_dict(text: str) -> dict[str, Any]:
     mode = "document"
     last_target: dict[str, Any] | None = None
     last_field: str | None = None
+    licence: dict[str, Any] = {}
 
-    for raw_line in text.splitlines():
+    lines = iter(text.splitlines())
+    for raw_line in lines:
         line = raw_line.rstrip()
         if not line.strip() or line.lstrip().startswith("#"):
             continue
@@ -967,7 +1042,17 @@ def spdx_tag_value_to_dict(text: str) -> dict[str, Any]:
             continue
         tag = tag.strip()
         value = value.strip()
+        if value.startswith("<text>"):  # may run over many lines, some of which look like tags
+            while "</text>" not in value and (more := next(lines, None)) is not None:
+                value += f"\n{more.rstrip()}"
+            value = value.removeprefix("<text>").partition("</text>")[0].strip()
 
+        if tag == "LicenseID":
+            licence = {"licenseId": value}
+            document.setdefault("hasExtractedLicensingInfos", []).append(licence)
+            mode = "license"
+            last_target, last_field = None, None
+            continue
         if tag == "PackageName":
             package = {"name": value}
             document["packages"].append(package)
@@ -987,7 +1072,11 @@ def spdx_tag_value_to_dict(text: str) -> dict[str, Any]:
         if mode == "file" or (mode == "package" and package is None):
             continue
 
-        if mode == "document":
+        if mode == "license":
+            last_target, last_field = (licence, _LICENSE_TAGS[tag]) if tag in _LICENSE_TAGS else (None, None)
+            if last_field:
+                licence[last_field] = value
+        elif mode == "document":
             last_target, last_field = _apply_document_tag(document, tag, value)
         else:
             last_target, last_field = _apply_package_tag(package, tag, value)
@@ -1014,6 +1103,9 @@ def _apply_document_tag(document: dict[str, Any], tag: str, value: str) -> tuple
 
     field = _DOCUMENT_TAGS.get(tag)
     if field is None:
+        return None, None
+    if tag == "ExternalDocumentRef":
+        document.setdefault(field, []).append(value)
         return None, None
     document[field] = value
     return document, field

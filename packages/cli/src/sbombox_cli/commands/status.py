@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 app = typer.Typer(help="Show project status.")
@@ -37,6 +38,8 @@ def status() -> None:
                 f"[bold]Score:[/bold] {score.get('total', '?')}/10 "
                 f"(grade {score.get('grade', '?')})"
             )
+        elif sbom.get("status") == "processed" and not sbom.get("component_count"):
+            console.print("[bold]Score:[/bold] not graded, as the SBOM lists no components")
         else:
             console.print("[yellow]No score run yet.[/yellow]")
         total, exact = client.count_vulnerabilities(project_id)
@@ -52,7 +55,7 @@ def status() -> None:
                 table.add_row(severity, advisory_id, str(finding.get("status") or "-"))
             console.print(table)
     except Exception as exc:
-        console.print(f"[red]Error:[/red] {exc}")
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(code=getattr(exc, "exit_code", 3)) from exc
     finally:
         if "client" in locals():

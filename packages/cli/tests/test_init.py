@@ -38,6 +38,17 @@ def test_signed_in_without_projects_is_told_to_create_one(monkeypatch: pytest.Mo
     assert "sbombox login" not in result.output
 
 
+def test_a_project_name_becomes_its_id(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A slug alone can be in several organizations, and the workflow would then be refused."""
+    monkeypatch.setenv("SBOMBOX_TOKEN", "sbx_test")
+    monkeypatch.setattr(ApiClient, "_request", lambda self, method, path, **kwargs: {
+        "results": [{"id": PROJECT}] if kwargs["params"]["project"] == "acme/api" else []})
+    result = _init("--project", "acme/api")
+    assert result.exit_code == 0, result.output
+    assert f"project: {PROJECT}" in (tmp_path / ".github/workflows/sbombox.yml").read_text()
+    assert _init("--project", "acme/typo").exit_code == 2
+
+
 def test_default_api_url_is_left_alone(tmp_path: Path) -> None:
     result = _init("--project", PROJECT)
     assert result.exit_code == 0, result.output

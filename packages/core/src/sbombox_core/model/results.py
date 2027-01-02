@@ -83,6 +83,8 @@ class Grade(StrEnum):
     C = "C"
     D = "D"
     F = "F"
+    #: The SBOM lists no components, so there is nothing to grade.
+    NONE = "N/A"
 
     @classmethod
     def from_score(cls, score: float) -> Grade:
@@ -99,12 +101,19 @@ class Grade(StrEnum):
 
 
 class ScoreResult(BaseModel):
-    """The outcome of scoring one SBOM against a ruleset profile."""
+    """The outcome of scoring one SBOM against a ruleset profile.
+
+    An SBOM without components is not graded: ``graded`` is false, ``grade`` is
+    ``N/A`` and ``total`` is 0, which is then not a score.
+    """
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
     total: float = 0.0
     grade: Grade = Grade.F
+    graded: bool = True
+    #: Whether an SBOM without components says that the software has no dependencies.
+    states_no_dependencies: bool = False
     categories: list[ScoreCategory] = Field(default_factory=list)
     run_id: str
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
@@ -118,6 +127,12 @@ class ScoreResult(BaseModel):
         if isinstance(value, str):
             return value.strip().upper() or Grade.F.value
         return value
+
+    def meets(self, minimum: float) -> bool:
+        """Whether it is good enough. An SBOM without components is only if it says that there are none."""
+        if minimum <= 0:
+            return True
+        return self.total >= minimum if self.graded else self.states_no_dependencies
 
 
 class RequirementResult(BaseModel):

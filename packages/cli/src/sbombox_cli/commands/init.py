@@ -13,6 +13,7 @@ from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 app = typer.Typer(help="Initialize SBOMBox in a repository.")
 console = Console()
@@ -59,12 +60,23 @@ variables:
 
 def _pick_project(explicit: str | None) -> tuple[str | None, str]:
     """Return ``(project_id, "")``, or ``(None, why)`` with a message the user can act on."""
-    from sbombox_cli.api_client import ApiClient, ApiError
+    from sbombox_cli.api_client import EXIT_USAGE, ApiClient, ApiError
     from sbombox_cli.config import load_config
 
     config = load_config()
-    if explicit or config.project_id:
-        return explicit or str(config.project_id), ""
+    chosen = explicit or (str(config.project_id) if config.project_id else "")
+    if chosen:
+        if not config.token or config.api_url_conflict:
+            return chosen, ""  # nobody to ask: the upload says if the name is wrong
+        try:
+            with ApiClient(config) as client:
+                # A name alone can be in several organizations; the id cannot.
+                return client.resolve_project(chosen), ""
+        except ApiError as exc:
+            if exc.exit_code == EXIT_USAGE:
+                return None, str(exc)
+            console.print(f"[yellow]Could not look up {chosen}[/yellow] ({escape(str(exc))}). Using it as it is.")
+            return chosen, ""
     if not config.token:
         return None, "Not signed in. Run `sbombox login`, or pass --project <uuid>."
     if config.api_url_conflict:
@@ -121,7 +133,7 @@ def default_branch(directory: Path) -> str:
 @app.command()
 def init(
     directory: Path = typer.Option(".", "--dir", help="Repository directory."),
-    project: str = typer.Option(None, "--project", "-p", help="Project UUID. Default: .sbombox.yml, or choose from your projects."),
+    project: str = typer.Option(None, "--project", "-p", help="Project UUID or org/project. Default: .sbombox.yml, or choose from your projects."),
     no_trust: bool = typer.Option(False, "--no-trust", help="Do not change the project's CI trust rules (e.g. if you are not a project admin)."),
     branch: str = typer.Option(
         None, "--branch", help="Branch whose pipelines may upload. Default: the repository's default branch."
@@ -156,7 +168,7 @@ def init(
         try:
             trust_repository(project_id, repo=repository_slug(repo_url), provider=forge, branch=branch)
         except (ApiError, typer.Exit) as exc:
-            console.print(f"[yellow]Could not trust the repository yet[/yellow] ({exc}). "
+            console.print(f"[yellow]Could not trust the repository yet[/yellow] ({escape(str(exc))}). "
                           "A project admin can run `sbombox ci trust` later.")
 
     if forge == "gitlab":

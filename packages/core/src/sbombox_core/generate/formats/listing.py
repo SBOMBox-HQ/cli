@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from packageurl import PackageURL
 
+from sbombox_core.generate.development import DEVELOPMENT
 from sbombox_core.generate.lockfiles import _split_name, package_key
 from sbombox_core.generate.native import _from_archive, _from_repository, _without_credentials
 from sbombox_core.generate.ranges import RANGE
@@ -71,6 +73,8 @@ class Listing:
     own: list[tuple[str, str]] = field(default_factory=list)
     #: purls of those that are in a public registry, whatever else the project uses.
     published: set[str | None] = field(default_factory=set)
+    #: purl type and name -> the extras or features of the package that are asked for.
+    extras: dict[tuple[str, str], set[str]] = field(default_factory=dict)
     _refs: dict[str, str] = field(default_factory=dict, repr=False)
     _wanted: list[tuple[str, str]] = field(default_factory=list, repr=False)
     _by_ref: dict[str, Component] = field(default_factory=dict, repr=False)
@@ -88,6 +92,7 @@ class Listing:
         licenses: list[str] | None = None,
         direct: bool = False,
         optional: bool = False,
+        development: bool = False,
         source: str | None = None,
     ) -> Component | None:
         """Add a package of a registry. ``name`` may hold the namespace, as its ecosystem writes it.
@@ -103,11 +108,11 @@ class Listing:
         purl = PackageURL(purl_type, namespace or None, short, version or None, qualifiers or None).to_string()
         component = Component(name=short, group=namespace or None, version=version or None, purl=purl)
         if purl_type in ("generic", "conda"):
-            if self.label not in _NAMED_AFTER:
+            if self.label not in _NAMED_AFTER and not (namespace and self.label == "CI"):  # an orb of CircleCI
                 component.cpe = known_cpe(short, version, programs=self.label in _OF_PROGRAMS or self.label in _OF_TOOLS and (version or "").count(".") > 1)
         add_source_link(component, source)
         return self.add(
-            component, key=key or name, wanted=wanted, hashes=hashes, licenses=licenses, direct=direct, optional=optional
+            component, key=key or name, wanted=wanted, hashes=hashes, licenses=licenses, direct=direct, optional=optional, development=development
         )
 
     def repository(
@@ -137,7 +142,7 @@ class Listing:
             if not component.version or component.purl.startswith("pkg:generic/"):
                 component.purl = PackageURL.from_string(component.purl)._replace(version=version).to_string()
             component.version = version
-        if name:
+        if name and not (component.purl or "").startswith("pkg:maven/"):
             component.name = name
         return self.add(component, key=key or name or component.name, **more)
 
@@ -151,7 +156,9 @@ class Listing:
         licenses: list[str] | None = None,
         direct: bool = False,
         optional: bool = False,
+        development: bool = False,
     ) -> Component | None:
+        """``optional`` is for what is not needed to run it, ``development`` for what is not part of the software at all."""
         from sbombox_core.generate.complete import _license_choices
 
         if len(self.components) >= _MAX_ENTRIES or not component.purl:
@@ -161,12 +168,16 @@ class Listing:
         if direct and ref not in self.direct:
             self.direct.append(ref)
         if (known := self._by_ref.get(ref)) is not None:
-            known.scope = "required" if not optional else known.scope
+            if not development:
+                known.scope = "required" if not optional else known.scope
+                known.properties.pop(DEVELOPMENT, None)
             if hashes and known.hashes and hashes != known.hashes:  # one release, another file for each platform
                 known.hashes = []
             return known
         component.bom_ref = ref
-        component.scope = "optional" if optional else "required"
+        component.scope = "optional" if optional or development else "required"
+        if development:
+            component.properties[DEVELOPMENT] = "true"
         component.hashes = [h for h in hashes or component.hashes if len(h.content) == _SIZES.get(h.alg.value)]
         if licenses:
             component.licenses = _license_choices(licenses)
@@ -177,6 +188,10 @@ class Listing:
         self.components.append(component)
         self.edges.setdefault(ref, [])
         return component
+
+    def ask_for(self, purl_type: str, name: str, extras: Iterable[str]) -> None:
+        """Note that ``name`` is wanted with ``extras``, which bring more packages."""
+        self.extras.setdefault((purl_type, name), set()).update(e.strip() for e in extras if e.strip())
 
     def link(self, source: str, target: str) -> None:
         """What the file calls ``source`` needs what it calls ``target``; either may come later."""

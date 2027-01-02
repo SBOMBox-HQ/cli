@@ -21,11 +21,24 @@ as strings; an empty list means the document is acceptable.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
 from sbombox_core.model.vex import VexStatement, VexStatus
+from sbombox_core.util.purl import parse_purl
+from sbombox_core.vex.notes import (
+    AFFECTED,
+    CDX_JUSTIFICATIONS,
+    CDX_RESPONSES,
+    FIXED,
+    NOT_AFFECTED,
+    OPENVEX_JUSTIFICATIONS,
+    RESPONSE_TEXT,
+    current,
+    extra_lines,
+    phrase,
+)
 
 __all__ = [
     "Advisory",
@@ -36,13 +49,12 @@ __all__ = [
     "vex_to_csaf",
 ]
 
-#: VEX justification → CSAF flag label (CSAF 2.0 §3.2.3.5).
-_FLAG_LABELS = {
-    "component_not_present": "component_not_present",
-    "vulnerable_code_not_present": "vulnerable_code_not_present",
-    "vulnerable_code_not_in_execute_path": "vulnerable_code_not_in_execute_path",
-    "vulnerable_code_cannot_be_controlled_by_adversary": "vulnerable_code_cannot_be_controlled_by_adversary",
-    "inline_mitigations_already_exist": "inline_mitigations_already_exist",
+#: CycloneDX response → CSAF remediation category. ``rollback`` has none of its own.
+_REMEDIES = {
+    "update": "vendor_fix",
+    "workaround_available": "workaround",
+    "will_not_fix": "no_fix_planned",
+    "can_not_fix": "none_available",
 }
 _STATUS_KEY = {
     VexStatus.NOT_AFFECTED: "known_not_affected",
@@ -51,7 +63,8 @@ _STATUS_KEY = {
     VexStatus.UNDER_INVESTIGATION: "under_investigation",
 }
 _CVE = re.compile(r"^CVE-\d{4}-\d{4,}$")
-_TLP = {"clear": "CLEAR", "white": "CLEAR", "green": "GREEN", "amber": "AMBER", "red": "RED"}
+#: CSAF 2.0 has the label TLP:CLEAR had before 2022.
+_TLP = {"clear": "WHITE", "white": "WHITE", "green": "GREEN", "amber": "AMBER", "red": "RED"}
 
 
 @dataclass(frozen=True)
@@ -94,13 +107,13 @@ def _iso(value: datetime | None) -> str:
     return (value or datetime.now(UTC)).astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
-def _product_tree(products: list[Product]) -> tuple[dict[str, Any], dict[str, str]]:
-    """Vendor → product name → product version branches; returns (tree, key→product_id)."""
+def _product_tree(products: list[Product], *, by_version: bool = False) -> tuple[dict[str, Any], dict[str, str]]:
+    """Vendor → product name → product version branches; returns (tree, key→product_id, or version→product_id)."""
     ids: dict[str, str] = {}
     vendors: dict[str, dict[str, list[dict[str, Any]]]] = {}
     for index, product in enumerate(products, start=1):
         pid = f"CSAFPID-{index:04d}"
-        ids[product.key] = pid
+        ids[product.version if by_version else product.key] = pid
         helper: dict[str, Any] = {}
         if product.purl:
             helper["purl"] = product.purl
@@ -137,7 +150,7 @@ def _document(category: str, title: str, tracking_id: str, publisher: Publisher,
     return {
         "category": category,
         "csaf_version": "2.0",
-        "distribution": {"tlp": {"label": _TLP.get(tlp.lower(), "CLEAR"), "url": "https://www.first.org/tlp/"}},
+        "distribution": {"tlp": {"label": _TLP.get(tlp.lower(), "WHITE"), "url": "https://www.first.org/tlp/"}},
         "lang": lang,
         "publisher": pub,
         "title": title,
@@ -160,6 +173,85 @@ def _ids(vulnerability_id: str) -> dict[str, Any]:
     return {"ids": [{"system_name": system, "text": vulnerability_id}]}
 
 
+def _utc(value: datetime | None) -> datetime:
+    value = value or datetime.min.replace(tzinfo=UTC)
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def _add_components(tree: dict[str, Any], ids: dict[str, str], statements: list[VexStatement], product: Product) -> Any:
+    """Add the packages statements are about to ``tree``; returns the product ids of a statement."""
+    parts: dict[str, str] = {}
+    pairs: dict[tuple[str, str], str] = {}
+
+    def new_id() -> str:
+        return f"CSAFPID-{len(ids) + len(parts) + len(pairs) + 1:04d}"
+
+    def used(stmt: VexStatement) -> list[str]:
+        version = stmt.product_version or product.version
+        if not stmt.products:
+            return [ids[version]]
+        return [pairs[version, ref] for ref in dict.fromkeys(stmt.products)]
+
+    for stmt in statements:
+        version = stmt.product_version or product.version
+        for ref in stmt.products:
+            parsed = parse_purl(ref) if ref.startswith("pkg:") else None
+            name = ref if parsed is None else f"{'/'.join(filter(None, (parsed.namespace, parsed.name)))} {parsed.version or ''}".strip()
+            if ref not in parts:
+                parts[ref] = new_id()
+                full: dict[str, Any] = {"name": name, "product_id": parts[ref]}
+                if parsed is not None:
+                    full["product_identification_helper"] = {"purl": ref}
+                tree.setdefault("full_product_names", []).append(full)
+            if (version, ref) not in pairs:
+                pairs[version, ref] = new_id()
+                whole = " ".join(filter(None, (product.vendor, product.name, version)))
+                tree.setdefault("relationships", []).append({
+                    "category": "default_component_of",
+                    "full_product_name": {"name": f"{name} as a component of {whole}", "product_id": pairs[version, ref]},
+                    "product_reference": parts[ref],
+                    "relates_to_product_reference": ids[version],
+                })
+    return used
+
+
+def _add_statement(entry: dict[str, Any], stmt: VexStatement, pids: list[str]) -> None:
+    entry["product_status"].setdefault(_STATUS_KEY[stmt.status], []).extend(pids)
+    details = (stmt.details or "").strip()
+    responses = [r for r in stmt.response if r in CDX_RESPONSES]
+    why = stmt.justification if stmt.status == VexStatus.NOT_AFFECTED else None
+    remedies = {r: _REMEDIES[r] for r in responses if r in _REMEDIES} if stmt.status == VexStatus.AFFECTED else {}
+    extra = extra_lines(
+        justification=why if why in CDX_JUSTIFICATIONS else None,
+        response=[r for r in responses if r not in remedies],
+        until=stmt.expires_at,
+    )
+
+    def text(otherwise: str) -> str:
+        return "\n\n".join(filter(None, (details or otherwise, extra)))
+
+    if stmt.status == VexStatus.NOT_AFFECTED:
+        if why in OPENVEX_JUSTIFICATIONS:
+            entry.setdefault("flags", []).append({"label": why, "product_ids": pids})
+        entry.setdefault("threats", []).append({
+            "category": "impact",
+            "details": text(phrase(why) if why in OPENVEX_JUSTIFICATIONS else NOT_AFFECTED),
+            "product_ids": pids,
+        })
+    elif stmt.status == VexStatus.UNDER_INVESTIGATION:
+        if details or extra:
+            entry.setdefault("threats", []).append({"category": "impact", "details": text(""), "product_ids": pids})
+    else:
+        found = [(category, RESPONSE_TEXT[r]) for r, category in remedies.items()]
+        if stmt.status == VexStatus.FIXED:
+            found = [("vendor_fix", FIXED)]
+        elif not found:  # with a text, that is what to do; without one nobody has said
+            found = [("mitigation", RESPONSE_TEXT.get(next(iter(responses), ""), ""))] if details or responses else [("none_available", AFFECTED)]
+        entry.setdefault("remediations", []).extend(
+            {"category": category, "details": text(otherwise), "product_ids": pids} for category, otherwise in found
+        )
+
+
 def vex_to_csaf(
     statements: list[VexStatement],
     *,
@@ -171,43 +263,34 @@ def vex_to_csaf(
 ) -> dict[str, Any]:
     """Statements about ``product`` as a ``csaf_vex`` document.
 
-    Each statement's ``products`` (if any) name extra product keys; otherwise
-    the statement applies to ``product``.
+    A statement about some packages only (its ``products``) is made about each
+    of them as a component of ``product``, never about the product as a whole.
+    Expired statements are left out, as CSAF has no expiry date. When two say
+    something about the same thing, the newer one counts.
     """
     product = product or Product(key="product", vendor="Unknown vendor", name="Product", version="")
     publisher = publisher or Publisher(name="SBOMBox user", namespace="https://sbombox.com")
-    tree, ids = _product_tree([product])
-    pid = ids[product.key]
-    by_vuln: dict[str, list[VexStatement]] = {}
-    for stmt in statements:
-        if stmt.vulnerability_id:
-            by_vuln.setdefault(stmt.vulnerability_id, []).append(stmt)
+    statements = sorted(
+        (s for s in current(statements) if s.vulnerability_id), key=lambda s: _utc(s.timestamp), reverse=True
+    )
+    versions = dict.fromkeys(s.product_version or product.version for s in statements) or [product.version]
+    tree, ids = _product_tree([
+        product if v == product.version else replace(product, version=v, purl=None, cpe=None) for v in versions
+    ], by_version=True)
+    used = _add_components(tree, ids, statements, product)
 
+    by_vuln: dict[str, list[tuple[VexStatement, list[str]]]] = {}
+    for stmt in statements:
+        by_vuln.setdefault(stmt.vulnerability_id or "", []).append((stmt, used(stmt)))
     vulnerabilities = []
-    for vuln_id, stmts in sorted(by_vuln.items()):
-        stmt = max(stmts, key=lambda s: s.timestamp or datetime.min.replace(tzinfo=UTC))
-        entry: dict[str, Any] = {**_ids(vuln_id), "product_status": {_STATUS_KEY[stmt.status]: [pid]}}
-        details = (stmt.details or "").strip()
-        if stmt.status == VexStatus.NOT_AFFECTED:
-            label = _FLAG_LABELS.get(stmt.justification or "")
-            if label:
-                entry["flags"] = [{"label": label, "product_ids": [pid]}]
-            entry["threats"] = [{
-                "category": "impact",
-                "details": details or (label or "Not affected").replace("_", " ").capitalize() + ".",
-                "product_ids": [pid],
-            }]
-        elif stmt.status in (VexStatus.AFFECTED, VexStatus.FIXED):
-            category = "vendor_fix" if stmt.status == VexStatus.FIXED or "update" in stmt.response else "mitigation"
-            if stmt.status == VexStatus.AFFECTED and not stmt.response:
-                category = "none_available"
-            entry["remediations"] = [{
-                "category": category,
-                "details": details or ("Update to the fixed version." if category == "vendor_fix" else "No fix is available yet."),
-                "product_ids": [pid],
-            }]
-        elif details:
-            entry["notes"] = [{"category": "details", "text": details, "title": "Investigation"}]
+    for vuln_id, said in sorted(by_vuln.items()):
+        entry: dict[str, Any] = {**_ids(vuln_id), "product_status": {}}
+        settled: set[str] = set()
+        for stmt, subjects in said:
+            pids = [pid for pid in subjects if pid not in settled]
+            settled.update(pids)
+            if pids:
+                _add_statement(entry, stmt, pids)
         vulnerabilities.append(entry)
 
     doc = {
@@ -289,6 +372,7 @@ _SCHEMA: dict[str, Any] = {
                     },
                 },
                 "title": {"type": "string", "minLength": 1},
+                "distribution": {"properties": {"tlp": {"properties": {"label": {"enum": ["AMBER", "GREEN", "RED", "WHITE"]}}}}},
                 "tracking": {
                     "type": "object",
                     "required": ["current_release_date", "id", "initial_release_date", "revision_history",
@@ -322,6 +406,8 @@ def _defined_ids(tree: dict[str, Any]) -> set[str]:
     walk(tree.get("branches", []))
     for fp in tree.get("full_product_names", []) or []:
         out.add(fp["product_id"])
+    for relation in tree.get("relationships", []) or []:
+        out.add(relation["full_product_name"]["product_id"])
     return out
 
 

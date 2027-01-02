@@ -7,8 +7,8 @@ Nothing is asked over the network and no credential is used:
 * **npm**: ``package.json`` in the project's ``node_modules`` folders, nested
   ones and pnpm's and Bun's stores included.
 * **NuGet**: the ``.nuspec`` in ``NUGET_PACKAGES`` or ``~/.nuget/packages``.
-* **Maven and Gradle**: the ``.pom`` in ``~/.m2/repository`` or Gradle's cache,
-  and the SHA-256 of the jar next to it.
+* **Maven and Gradle**: the ``.pom`` in Maven's local repository or Gradle's cache,
+  and the SHA-256 of the jar next to it (see :class:`JavaCopies`).
 
 Only the copy of the exact version is used. Python packages are read from
 ``.venv`` by :mod:`sbombox_core.generate.python`. Files are only parsed, and
@@ -18,6 +18,7 @@ symlinks inside the project are not followed.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 from itertools import islice
@@ -31,11 +32,11 @@ from sbombox_core.util.licenses import is_valid_spdx_license
 from sbombox_core.util.supplier import SOURCE_PACKAGE_METADATA
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Iterator
 
     from sbombox_core.generate.sources import ProjectFiles
 
-__all__ = ["INSTALLED_TYPES", "InstalledPackages", "downloaded_versions"]
+__all__ = ["INSTALLED_TYPES", "InstalledPackages", "JavaCopies"]
 
 #: purl types whose installed copies can be read here.
 INSTALLED_TYPES = frozenset({"npm", "nuget", "maven"})
@@ -44,6 +45,8 @@ MAX_FOLDERS = 100_000
 _MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
 #: A name or version used as a folder name; anything else could lead out of the cache.
 _SEGMENT = re.compile(r"(?!\.+$)[A-Za-z0-9._+~-]{1,214}")
+_REPOSITORY_OPTION = re.compile(r"-Dmaven\.repo\.local=(?:[\"']([^\"']+)[\"']|([^\s\"']+))")
+_REPOSITORY_SETTING = re.compile(r"<localRepository>([^<]+)</localRepository>")
 
 
 class _Given:
@@ -84,6 +87,7 @@ class InstalledPackages:
 
     def __init__(self, files: ProjectFiles) -> None:
         self._files = files
+        self._java = JavaCopies(files.root)
         self._npm_folders: dict[str, list[Path]] | None = None
 
     def facts(
@@ -100,7 +104,7 @@ class InstalledPackages:
             unclear = _npm(facts, namespace, name, version, _given(manifest))
         elif purl_type in ("nuget", "maven"):
             folder = _nuget_folder(name, version) if purl_type == "nuget" else None
-            text = _nuspec(name, version) if purl_type == "nuget" else _pom(namespace or "", name, version)
+            text = _nuspec(name, version) if purl_type == "nuget" else self._java.pom(namespace or "", name, version)
             if text is None:
                 return None
             read = _nuget if purl_type == "nuget" else _maven
@@ -110,7 +114,7 @@ class InstalledPackages:
         if facts.licenses and not all(is_valid_spdx_license(v) for v in facts.licenses):
             unclear, facts.licenses = facts.licenses, []
         # A file inside a package cannot vouch for its archive, but Maven keeps the archive itself.
-        facts.hash = _jar_digest(namespace or "", name, version) if purl_type == "maven" else None
+        facts.hash = self._java.digest(namespace or "", name, version) if purl_type == "maven" else None
         facts.supplier_source = SOURCE_PACKAGE_METADATA
         return facts, [] if facts.licenses else unclear
 
@@ -173,53 +177,95 @@ def _nuspec(name: str, version: str) -> str | None:
     return _read_text(folder / f"{name.lower()}.nuspec", MAX_MANIFEST_BYTES) if folder is not None else None
 
 
-def _maven_copies(group: str, name: str, version: str, ending: str) -> Iterator[Path]:
-    """Where Maven and Gradle would keep a package's file on this machine."""
-    if not all(_SEGMENT.fullmatch(s) for s in (*group.split("."), name, version)):
-        return
-    home, file = Path.home(), f"{name}-{version}.{ending}"
-    yield home.joinpath(".m2", "repository", *group.split("."), name, version, file)
-    gradle = Path(os.environ.get("GRADLE_USER_HOME") or home / ".gradle")
-    for folder in _folders(gradle / "caches" / "modules-2" / "files-2.1" / group / name / version):
-        yield folder / file
+class JavaCopies:
+    """What Maven and Gradle have downloaded to this machine, wherever the build in ``folder`` keeps it.
 
-
-def _pom(group: str, name: str, version: str) -> str | None:
-    texts = (_read_text(p, MAX_MANIFEST_BYTES) for p in _maven_copies(group, name, version, "pom"))
-    return next((t for t in texts if t is not None), None)
-
-
-def downloaded_versions(folder: Path) -> Callable[[str, str], list[str]]:
-    """The versions of a package that Maven and Gradle have the archive of here, if the build in ``folder`` has run.
-
-    A build that just ran answers what a version range became better than the registry does later.
+    Maven's place is ``~/.m2/repository``, unless ``settings.xml``, ``.mvn``, ``MAVEN_OPTS`` or ``MAVEN_ARGS`` names
+    another one, as builds in CI do to keep it between runs. Gradle's is ``GRADLE_USER_HOME`` or ``~/.gradle``, and
+    ``GRADLE_RO_DEP_CACHE`` for one that several builds share.
     """
-    if not any((folder / name).is_dir() for name in ("target", "build", ".gradle")):
-        return lambda *_: []
 
-    def versions(group: str, name: str) -> list[str]:
+    def __init__(self, folder: Path) -> None:
+        home = Path.home()
+        self._folder = folder
+        self._maven = list(dict.fromkeys([*_maven_repositories(folder), home / ".m2" / "repository"]))
+        gradle = [Path(os.environ.get("GRADLE_USER_HOME") or home / ".gradle") / "caches"]
+        if shared := os.environ.get("GRADLE_RO_DEP_CACHE"):
+            gradle.append(Path(shared))
+        self._gradle = [g / "modules-2" / "files-2.1" for g in gradle]
+
+    def _copies(self, group: str, name: str, version: str, ending: str) -> Iterator[Path]:
+        """Where a package's file would be."""
+        if not all(_SEGMENT.fullmatch(s) for s in (*group.split("."), name, version)):
+            return
+        file = f"{name}-{version}.{ending}"
+        for store in self._maven:
+            yield store.joinpath(*group.split("."), name, version, file)
+        for store in self._gradle:
+            for folder in _folders(store / group / name / version):
+                yield folder / file
+                if version.endswith("-SNAPSHOT"):  # named after the build: billing-1.2-20261229.024906-9.pom
+                    yield from sorted(_files(folder, f"{name}-{version.removesuffix('SNAPSHOT')}", f".{ending}"))
+
+    def _text(self, group: str, name: str, version: str, ending: str) -> str | None:
+        texts = (_read_text(p, MAX_MANIFEST_BYTES) for p in self._copies(group, name, version, ending))
+        return next((t for t in texts if t is not None), None)
+
+    def pom(self, group: str, name: str, version: str) -> str | None:
+        return self._text(group, name, version, "pom")
+
+    def module(self, group: str, name: str, version: str) -> Any:
+        """What Gradle's own file about the package says, or ``None``."""
+        text = self._text(group, name, version, "module")
+        try:
+            return json.loads(text) if text else None
+        except (ValueError, RecursionError):
+            return None
+
+    def catalog(self, group: str, name: str, version: str) -> str | None:
+        return self._text(group, name, version, "toml")
+
+    def versions(self, group: str, name: str) -> list[str]:
+        """The versions of a package whose archive is here, if the build in the folder has run.
+
+        A build that just ran answers what a version range became better than the registry does later.
+        """
+        if not any((self._folder / f).is_dir() for f in ("target", "build", ".gradle")):
+            return []
         if not all(_SEGMENT.fullmatch(s) for s in (*group.split("."), name)):
             return []
-        home = Path.home()
-        gradle = Path(os.environ.get("GRADLE_USER_HOME") or home / ".gradle")
-        folders = [
-            *_folders(home.joinpath(".m2", "repository", *group.split("."), name)),
-            *_folders(gradle / "caches" / "modules-2" / "files-2.1" / group / name),
-        ]
-        found = dict.fromkeys(f.name for f in folders if _SEGMENT.fullmatch(f.name))
-        return [v for v in found if any(p.is_file() for e in ("jar", "aar") for p in _maven_copies(group, name, v, e))]
+        places = [s.joinpath(*group.split("."), name) for s in self._maven] + [s / group / name for s in self._gradle]
+        found = dict.fromkeys(f.name for place in places for f in _folders(place) if _SEGMENT.fullmatch(f.name))
+        return [v for v in found if any(p.is_file() for e in ("jar", "aar") for p in self._copies(group, name, v, e))]
 
-    return versions
+    def digest(self, group: str, name: str, version: str) -> tuple[str, str] | None:
+        """The SHA-256 of the archive a build downloaded; Maven Central has one for few packages."""
+        for ending in ("jar", "aar"):
+            for path in self._copies(group, name, version, ending):
+                try:
+                    if path.is_file() and path.stat().st_size <= _MAX_ARCHIVE_BYTES:
+                        with path.open("rb") as file:
+                            return "SHA-256", hashlib.file_digest(file, "sha256").hexdigest()
+                except OSError:
+                    continue
+        return None
 
 
-def _jar_digest(group: str, name: str, version: str) -> tuple[str, str] | None:
-    """The SHA-256 of the archive a build downloaded; Maven Central has one for few packages."""
-    for ending in ("jar", "aar"):
-        for path in _maven_copies(group, name, version, ending):
-            try:
-                if path.is_file() and path.stat().st_size <= _MAX_ARCHIVE_BYTES:
-                    with path.open("rb") as file:
-                        return "SHA-256", hashlib.file_digest(file, "sha256").hexdigest()
-            except OSError:
-                continue
-    return None
+def _files(folder: Path, start: str, ending: str) -> list[Path]:
+    try:
+        return [p for p in folder.iterdir() if p.name.startswith(start) and p.name.endswith(ending)]
+    except OSError:
+        return []
+
+
+def _maven_repositories(folder: Path) -> Iterator[Path]:
+    """The folders that Maven is told to keep its downloads in, the one that wins first."""
+    told = [os.environ.get("MAVEN_ARGS"), *(_read_text(folder / ".mvn" / f, MAX_MANIFEST_BYTES) for f in ("maven.config", "jvm.config")), os.environ.get("MAVEN_OPTS")]
+    settings = _read_text(Path.home() / ".m2" / "settings.xml", MAX_MANIFEST_BYTES) or ""
+    places = [(m[1] or m[2]) for text in told for m in _REPOSITORY_OPTION.finditer(text or "")]
+    places += [m[1].strip() for m in _REPOSITORY_SETTING.finditer(re.sub(r"(?s)<!--.*?-->", "", settings))]
+    for place in places:
+        place = place.replace("${user.home}", str(Path.home()))
+        place = re.sub(r"\$\{env\.(\w+)\}", lambda m: os.environ.get(m[1], m[0]), place)
+        if place and "${" not in place:
+            yield folder / place  # which is the place itself if that is absolute

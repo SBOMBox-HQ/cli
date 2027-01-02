@@ -7,16 +7,23 @@ runtime.
 
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 
-from license_expression import ExpressionError, LicenseExpression, LicenseSymbol, Licensing, get_spdx_licensing
+from license_expression import LicenseExpression, LicenseSymbol, Licensing, get_spdx_licensing
+
+from sbombox_core.util.spdx_ids import ADDED_IN
 
 __all__ = [
+    "NO_LICENSE_TEXT",
+    "OWN_REFERENCE",
     "SPDX_NOASSERTION",
     "SPDX_NONE",
     "extract_license_ids",
     "is_valid_spdx_license",
     "normalize_license_expression",
+    "spdx_expression",
+    "spdx_id",
 ]
 
 #: SPDX reserved value meaning "the license could not be determined".
@@ -25,13 +32,49 @@ SPDX_NOASSERTION = "NOASSERTION"
 SPDX_NONE = "NONE"
 
 _RESERVED_VALUES = frozenset({SPDX_NOASSERTION, SPDX_NONE})
+_USER_DEFINED = re.compile(r"(?:LicenseRef|DocumentRef|AdditionRef)-[^\s()]+")
+#: A licence or addition that a document defines itself. ``DocumentRef-x:LicenseRef-y`` is of another document.
+OWN_REFERENCE = re.compile(r"(?<![A-Za-z0-9.:-])(?:LicenseRef|AdditionRef)-[A-Za-z0-9.-]+")
+#: A licence or addition that another document defines.
+OTHERS_REFERENCE = re.compile(r"(DocumentRef-[A-Za-z0-9.+-]+):((?:LicenseRef|AdditionRef)-[A-Za-z0-9.-]+)")
+#: What an SPDX definition says when nobody gave the text. SPDX requires one.
+NO_LICENSE_TEXT = "The licence text is not available: the source of this SBOM gives only the reference."
+#: The same for a licence of another document, when it is not known which.
+NO_LICENSE_DOCUMENT = "Another SPDX document defines this licence. The source of this SBOM does not say which."
 
 
 @lru_cache(maxsize=1)
 def _spdx_licensing() -> Licensing:
-    """Return the cached SPDX-aware :class:`~license_expression.Licensing`."""
-    licensing: Licensing = get_spdx_licensing()
-    return licensing
+    """Return the cached SPDX-aware :class:`~license_expression.Licensing`.
+
+    Without the library's own ``LicenseRef-scancode-*``: it would write those for
+    listed licences (``Net-SNMP``) and for the references of others
+    (``LicenseRef-GPL``), in documents that do not define them.
+    """
+    known = {
+        symbol.key: LicenseSymbol(
+            symbol.key,
+            aliases=tuple(a for a in symbol.aliases if not _USER_DEFINED.fullmatch(a)),
+            is_deprecated=symbol.is_deprecated,
+            is_exception=symbol.is_exception,
+        )
+        for symbol in get_spdx_licensing().known_symbols.values()
+        if not _USER_DEFINED.fullmatch(symbol.key)
+    }
+    names = {name.lower() for symbol in known.values() for name in (symbol.key, *symbol.aliases)}
+    missing = [LicenseSymbol(i) for key, i in _listed_ids(None).items() if key not in names]
+    return Licensing([*known.values(), *missing])
+
+
+def _parse_spdx(text: str) -> LicenseExpression | None:
+    """The expression *text* is, when each of its identifiers is known to SPDX or user-defined."""
+    licensing = _spdx_licensing()
+    try:
+        parsed: LicenseExpression | None = licensing.parse(text)
+        unknown = licensing.unknown_license_symbols(parsed) if parsed is not None else []
+    except Exception:  # noqa: BLE001 - any parse failure means "not valid"
+        return None
+    return parsed if all(_USER_DEFINED.fullmatch(symbol.key) for symbol in unknown) else None
 
 
 @lru_cache(maxsize=1)
@@ -67,16 +110,42 @@ def is_valid_spdx_license(license_id: str) -> bool:
         return True
 
     # ``LicenseRef-*`` and ``DocumentRef-*`` are user-defined but valid SPDX.
-    if candidate.startswith(("LicenseRef-", "DocumentRef-", "AdditionRef-")):
+    if _USER_DEFINED.fullmatch(candidate):
         return True
+    return _parse_spdx(candidate) is not None
 
-    try:
-        licensing.parse(candidate, validate=True)
-    except ExpressionError:
-        return False
-    except Exception:  # noqa: BLE001 - any parse failure means "not valid"
-        return False
-    return True
+
+@lru_cache(maxsize=8)
+def _listed_ids(cyclonedx: str | None) -> dict[str, str]:
+    """Lower-cased identifier -> its spelling, up to and including release *cyclonedx*."""
+    lists = [ids for release, ids in ADDED_IN.items() if cyclonedx is None or release <= cyclonedx]
+    return {i.lower(): i for ids in lists for i in ids.split()}
+
+
+def spdx_id(name: str, cyclonedx: str | None = None) -> str | None:
+    """*name* as the SPDX list spells it; ``None`` when it is not in the list.
+
+    Unlike :func:`is_valid_spdx_license` this takes no aliases (``GPL``,
+    ``BSD-2``), expressions or ``LicenseRef``. With *cyclonedx*, only the
+    identifiers which the schema of that CycloneDX version accepts count.
+    """
+    return _listed_ids(cyclonedx).get(name.strip().lower())
+
+
+def spdx_expression(text: str) -> str | None:
+    """*text* with its identifiers as SPDX spells them; ``None`` when one is an alias or unknown."""
+    if not is_valid_spdx_license(text):
+        return None
+    words = re.split(r"([\s()]+)", text.strip())
+    for i, word in enumerate(words[::2]):
+        if word.upper() in ("AND", "OR", "WITH"):
+            words[2 * i] = word.upper()
+        elif word and not _USER_DEFINED.fullmatch(word):
+            known = spdx_id(word)
+            if known is None:
+                return None
+            words[2 * i] = known
+    return "".join(words)
 
 
 def normalize_license_expression(expr: str) -> str:
@@ -96,12 +165,7 @@ def normalize_license_expression(expr: str) -> str:
     if candidate.upper() in _RESERVED_VALUES:
         return candidate.upper()
 
-    licensing = _spdx_licensing()
-    try:
-        parsed: LicenseExpression | None = licensing.parse(candidate, validate=True)
-    except Exception:  # noqa: BLE001 - fall through to the generic renderer
-        parsed = None
-
+    parsed = _parse_spdx(candidate)
     if parsed is not None:
         return str(parsed.render())
 

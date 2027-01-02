@@ -80,7 +80,7 @@ def enrich_sbom(
     Returns:
         The SBOM with enriched components.
     """
-    for component in sbom.components:
+    for component in sbom.walk_components():
         enrich_component(component, client=client)
     return sbom
 

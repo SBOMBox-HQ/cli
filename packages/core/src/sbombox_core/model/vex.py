@@ -78,6 +78,8 @@ class VexStatement(BaseModel):
         validation_alias=AliasChoices("expires_at", "expires", "expiresAt"),
     )
     products: list[str] = Field(default_factory=list)
+    #: The one release of the product it is about; empty for every release.
+    product_version: str | None = None
 
     @field_validator("status", mode="before")
     @classmethod

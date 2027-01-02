@@ -262,3 +262,18 @@ def test_cra_readiness_cites_cra_annex_clauses():
     # The SBOM obligation itself, and the SBOM as part of the technical documentation.
     assert refs["cra-1"] == refs["cra-7"] == "Annex I Part II(1)"
     assert refs["cra-8"] == "Annex VII(2)(b)"
+
+
+@pytest.mark.parametrize("profile", list_profiles())
+def test_every_requirement_names_a_check_that_exists(profile):
+    """A misspelt check name fails every SBOM, however good it is."""
+    from sbombox_core.compliance import _CHECK_FUNCTIONS
+
+    missing = [r["id"] for r in load_profile(profile)["requirements"] if r["check"] not in _CHECK_FUNCTIONS]
+    assert missing == []
+
+
+def test_fsct_accepts_the_formats_it_names():
+    for fixture in (CDX_JSON, SPDX_JSON):
+        result = check_compliance(_sbom_from_fixture(fixture), "fsct")
+        assert next(r for r in result.requirements if r.id == "fsct-1").status == "pass"

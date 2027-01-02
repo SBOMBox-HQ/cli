@@ -2,17 +2,27 @@
 
 A manifest names direct dependencies, mostly as ranges. They are listed with
 their range, and with a version only when just one is allowed. With a lockfile
-beside or above it, a manifest adds nothing and is not read.
+beside or above it in the scanned folder, a manifest adds nothing and is not read.
 """
 
 from __future__ import annotations
 
 import ast
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
+from sbombox_core.generate.development import (
+    DEVELOPMENT_GROUP,
+    gem_groups,
+    opens_block,
+    is_development_requirements,
+    mix_dependencies,
+    requirements_kind,
+)
 from sbombox_core.generate.formats.languages import (
     NOT_SHIPPED,
     _names,
@@ -24,15 +34,29 @@ from sbombox_core.generate.formats.listing import Listing, exact_version
 from sbombox_core.generate.lockfiles import _dict, _json, _str, _toml
 
 
+#: The folder being scanned. No generator reads a lockfile above it, so one there says nothing about a manifest.
+_TOP: ContextVar[Path | None] = ContextVar("top", default=None)
+
+
+@contextmanager
+def scanned(root: Path) -> Iterator[None]:
+    """While the manifests below ``root`` are read."""
+    token = _TOP.set(root)
+    try:
+        yield
+    finally:
+        _TOP.reset(token)
+
+
 def _locked(path: Path, *names: str) -> bool:
-    """Whether one of the lockfiles ``names`` is beside ``path``, or above it in the same repository."""
-    here = path.parent
+    """Whether one of the lockfiles ``names`` is beside ``path``, or above it in the scanned folder."""
+    here, top = path.parent, _TOP.get()
     for _ in range(8):
         if any((here / name).exists() for name in names) or (
             "Package.resolved" in names and any(here.glob("*.xc*/**/Package.resolved"))
         ):
             return True
-        if (here / ".git").exists() or here.parent == here:
+        if here == top or (here / ".git").exists() or here.parent == here:
             return False
         here = here.parent
     return False
@@ -48,14 +72,18 @@ def _from(registry: Any) -> dict[str, str] | None:
     return {"repository_url": text if "://" in text else f"https://{text}.invalid"} if text else None
 
 
-def _git(found: Listing, url: str, ref: str | None, name: str, *, optional: bool = False) -> None:
-    found.repository(url, ref, name=name, wanted=None if ref else "*", direct=True, optional=optional)
+def _git(found: Listing, url: str, ref: str | None, name: str, *, optional: bool = False, development: bool = False) -> None:
+    found.repository(url, ref, name=name, wanted=None if ref else "*", direct=True, optional=optional, development=development)
 
 
 # ------------------------------------------------------------------ JavaScript
 
-_NPM_LOCKS = ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb",
-              "deno.lock", "node_modules", "rush.json")  # fmt: skip
+#: Only those that are read: ``bun.lockb`` is not, and a ``node_modules`` folder says nothing without one of these.
+_NPM_LOCKS = ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "deno.lock",
+              *(f"common/config/rush/{n}" for n in ("pnpm-lock.yaml", "npm-shrinkwrap.json", "yarn.lock")))  # fmt: skip
+
+
+_NPM_NAME = re.compile(r"(?:@[\w.~-]*[\w~-]/)?[\w~-][\w.~-]*")
 
 
 def package_json(path: Path) -> Listing | None:
@@ -65,28 +93,29 @@ def package_json(path: Path) -> Listing | None:
         found.own.append(("npm", name))
     if _locked(path, *_NPM_LOCKS):
         return _done(found)
-    for field, optional in (("dependencies", False), ("optionalDependencies", False), ("devDependencies", True)):
+    for field, development in (("dependencies", False), ("optionalDependencies", False), ("devDependencies", True)):
         for name, wanted in _dict(data.get(field)).items():
-            _npm_package(found, name, str(wanted).strip(), optional)
+            installed = _str(_dict(_json(path.parent / "node_modules" / name / "package.json")).get("version")) if _NPM_NAME.fullmatch(name) else None
+            _npm_package(found, name, str(wanted).strip(), development, installed)
     return _done(found)
 
 
-def _npm_package(found: Listing, name: str, wanted: str, optional: bool = False) -> None:
+def _npm_package(found: Listing, name: str, wanted: str, development: bool = False, installed: str | None = None) -> None:
     if re.match(r"(?:workspace|file|link|portal|patch|catalog):|\.{0,2}/|~/", wanted):
         return
     if alias := re.fullmatch(r"npm:((?:@[^/@]+/)?[^@]+)(?:@(.*))?", wanted):
         name, wanted = alias[1], alias[2] or "*"
     short = re.fullmatch(r"(?:github:)?([\w.-]+/[\w.-]+?)(?:\.git)?(?:#(.+))?", wanted)
     if short and not wanted.startswith("@"):
-        _git(found, f"https://github.com/{short[1]}", short[2], name, optional=optional)
+        _git(found, f"https://github.com/{short[1]}", short[2], name, development=development)
     elif "://" in wanted:
         url, _, ref = wanted.partition("#")
         if url.startswith("git") or url.endswith(".git"):
-            _git(found, url.removeprefix("git+"), ref.removeprefix("semver:") or None, name, optional=optional)
+            _git(found, url.removeprefix("git+"), ref.removeprefix("semver:") or None, name, development=development)
         elif url.startswith("https://"):
-            found.archive(url, name=name, direct=True, optional=optional)
+            found.archive(url, name=name, direct=True, development=development)
     else:
-        found.package("npm", name, exact_version(wanted), wanted=wanted or "*", direct=True, optional=optional)
+        found.package("npm", name, exact_version(installed or wanted), wanted=wanted or "*", direct=True, development=development)
 
 
 def deno_json(path: Path) -> Listing | None:
@@ -114,10 +143,10 @@ def requirements_lock(path: Path) -> Listing | None:
     return None if re.search(r"^dependencies:", _text(path), re.M) else requirements(path)
 
 
-def _requirements(found: Listing, lines: Iterable[Any], *, optional: bool = False) -> None:
+def _requirements(found: Listing, lines: Iterable[Any], *, optional: bool = False, development: bool = False) -> None:
     for line in lines:
         if isinstance(line, str) and line.strip():
-            pip_requirement(found, line, optional=optional)
+            pip_requirement(found, line, optional=optional, development=development)
 
 
 def requirements(path: Path) -> Listing | None:
@@ -126,13 +155,13 @@ def requirements(path: Path) -> Listing | None:
         return None
     text = re.sub(r"\\\s*\n", " ", _text(path))
     found = Listing("Python", path)
-    stem = f"{path.parent.name}-{path.stem}" if path.parent.name in ("requirements", "reqs", "deps") else path.stem
-    kind = re.sub(r"(?i)^.*?(?:requirements|reqs|deps)[-_.]?|[-_.]?requirements$", "", stem)
+    kind = requirements_kind(path)
     lines = [x.strip() for x in text.splitlines()]
     _requirements(
         found,
         (x for x in lines if x and not x.startswith(("#", ".", "/", "http")) and (not x.startswith("-") or "git+" in x)),
         optional=bool(kind and NOT_SHIPPED.fullmatch(kind)),
+        development=is_development_requirements(path),
     )
     return _done(found)
 
@@ -146,33 +175,35 @@ def pyproject(path: Path) -> Listing | None:
     if _locked(path, *_PYTHON_LOCKS):
         return _done(found)
     _requirements(found, _names(project.get("dependencies")))
-    for group in _dict(project.get("optional-dependencies")).values():
-        _requirements(found, _names(group), optional=True)
-    for group in _dict(data.get("dependency-groups")).values():
-        _requirements(found, _names(group), optional=True)
+    for extra, listed in _dict(project.get("optional-dependencies")).items():
+        _requirements(found, _names(listed), optional=True, development=bool(DEVELOPMENT_GROUP.fullmatch(str(extra))))
+    for listed in _dict(data.get("dependency-groups")).values():
+        _requirements(found, _names(listed), development=True)
     groups = _dict(poetry.get("group"))
-    for listed, optional in (
+    for listed, development in (
         (poetry.get("dependencies"), False),
         (poetry.get("dev-dependencies"), True),
         *((_dict(g).get("dependencies"), True) for g in groups.values()),
     ):
         for name, wanted in _dict(listed).items():
             if name != "python":
-                _python_table(found, name, wanted, optional)
+                _python_table(found, name, wanted, development)
     return _done(found)
 
 
-def _python_table(found: Listing, name: str, wanted: Any, optional: bool) -> None:
+def _python_table(found: Listing, name: str, wanted: Any, development: bool) -> None:
     entry = _dict(wanted)
     if entry.get("path"):
         return
     if git := _str(entry.get("git")):
-        _git(found, git, _str(entry.get("rev")) or _str(entry.get("tag")) or _str(entry.get("branch")), name, optional=optional)
+        _git(found, git, _str(entry.get("rev")) or _str(entry.get("tag")) or _str(entry.get("branch")), name, development=development)
         return
     text = str(entry.get("version") or "*") if entry else str(wanted)
     exact = re.fullmatch(r"={0,2}\s*(\d[\w.+!-]*)", text.strip())
     found.package("pypi", name, exact[1] if exact else None, wanted=text, direct=True,
-                  optional=optional or entry.get("optional") is True)  # fmt: skip
+                  optional=entry.get("optional") is True, development=development)  # fmt: skip
+    if not development:
+        found.ask_for("pypi", name, _names(entry.get("extras")))
 
 
 def pipfile(path: Path) -> Listing | None:
@@ -180,11 +211,11 @@ def pipfile(path: Path) -> Listing | None:
         return None
     data = _dict(_toml(path))
     found = Listing("Python", path)
-    for field, optional in (("packages", False), ("dev-packages", True)):
+    for field, development in (("packages", False), ("dev-packages", True)):
         for name, wanted in _dict(data.get(field)).items():
             if _dict(wanted).get("path"):
                 continue
-            _python_table(found, name, wanted, optional)
+            _python_table(found, name, wanted, development)
     return _done(found)
 
 
@@ -226,8 +257,9 @@ def setup_py(path: Path) -> Listing | None:
             if not locked:
                 needs = value(given.get("install_requires"))
                 _requirements(found, needs if isinstance(needs, list | tuple) else [])
-                for extra in _dict(value(given.get("extras_require"))).values():
-                    _requirements(found, extra if isinstance(extra, list | tuple) else [], optional=True)
+                for extra, listed in _dict(value(given.get("extras_require"))).items():
+                    _requirements(found, listed if isinstance(listed, list | tuple) else [], optional=True,
+                                  development=bool(DEVELOPMENT_GROUP.fullmatch(str(extra))))  # fmt: skip
     return _done(found)
 
 
@@ -240,10 +272,10 @@ def composer(path: Path) -> Listing | None:
     if name := _str(data.get("name")):
         found.own.append(("composer", name))
     if not _locked(path, "composer.lock"):
-        for field, optional in (("require", False), ("require-dev", True)):
+        for field, development in (("require", False), ("require-dev", True)):
             for name, wanted in _dict(data.get(field)).items():
                 if "/" in name:  # not PHP itself or one of its extensions
-                    found.package("composer", name, exact_version(str(wanted)), wanted=str(wanted), direct=True, optional=optional)
+                    found.package("composer", name, exact_version(str(wanted)), wanted=str(wanted), direct=True, development=development)
     return _done(found)
 
 
@@ -257,35 +289,39 @@ def gemfile(path: Path) -> Listing | None:
         if not _locked(path, "Gemfile.lock", "gems.locked"):
             for kind, name, more in re.findall(r"\.add_(\w*?)_?dependency\s*\(?\s*[\"']([\w.-]+)[\"']([^\n]*)", text):
                 wanted = ", ".join(re.findall(r"[\"']\s*([<>=~!]*\s*\d[^\"']*)[\"']", more))
-                found.package("gem", name, exact_version(wanted), wanted=wanted or "*", direct=True, optional=kind == "development")
+                found.package("gem", name, exact_version(wanted), wanted=wanted or "*", direct=True, development=kind == "development")
         return _done(found)
     if _locked(path, "Gemfile.lock", "gems.locked"):
         return None
-    blocks: list[bool] = []
+    text = re.sub(r"(?m)\s#[^\n{]*$", "", text)
+    followed = gem_groups(text)
+    groups = followed or {}
     places: list[str | None] = []
+    private: str | None = None
     for line in text.splitlines():
         line = line.strip()
-        if re.match(r"(?:group|platforms?|source|git|path|if|unless|install_if)\b.*(?:\bdo\b|^(?:if|unless)\b)", line):
-            blocks.append(bool(re.match(r"group\b.*:(?:development|test|ci|lint|docs?)\b", line)))
+        if opens_block(line) or re.search(r"\{\s*(?:\|[^|]*\|)?\s*$", line):
             place = re.match(r"source\s*\(?\s*[\"']([^\"']+)", line)
             places.append(place[1] if place and not re.match(r"https?://(?:index\.)?rubygems\.org", place[1]) else None)
-        elif re.match(r"end\b", line) and blocks:
-            blocks.pop()
-            places.pop()
+            private = places[-1] or private
+        elif re.match(r"end\b|\}", line):
+            if places:
+                places.pop()
         elif m := re.match(r"gem\s*\(?\s*[\"']([\w.-]+)[\"'](.*)", line):
             if re.search(r"\bpath\s*(?::|=>)", m[2]):
                 continue
-            optional = any(blocks) or bool(re.search(r"group[s]?\s*(?::|=>)\s*\[?\s*:(?:development|test)", m[2]))
+            development = groups.get(m[1], False)
             git = re.search(r"(?:\b|:)(git|github)\s*(?::|=>)\s*[\"']([^\"']+)", m[2])
             if git:
                 ref = re.search(r"(?:\b|:)(?:ref|tag|branch)\s*(?::|=>)\s*[\"']([^\"']+)", m[2])
-                _git(found, git[2] if git[1] == "git" else f"https://github.com/{git[2]}", ref[1] if ref else None, m[1], optional=optional)
+                _git(found, git[2] if git[1] == "git" else f"https://github.com/{git[2]}", ref[1] if ref else None, m[1], development=development)
                 continue
             wanted = ", ".join(re.findall(r"(?:^|,)\s*[\"']\s*([<>=~!]*\s*\d[^\"']*)[\"']", m[2]))
             given = re.search(r"\bsource\s*(?::|=>)\s*[\"']([^\"']+)", m[2])
-            place = given[1] if given else next((p for p in reversed(places) if p), None)
-            found.package("gem", m[1], exact_version(wanted), wanted=wanted or "*", direct=True, optional=optional,
-                          qualifiers=_from(place) if place and "rubygems.org" not in place else None)  # fmt: skip
+            # Where the blocks do not add up, a gem below a private source may be from there: its name is not sent anywhere.
+            server = given[1] if given else next((p for p in reversed(places) if p), private if followed is None else None)
+            found.package("gem", m[1], exact_version(wanted), wanted=wanted or "*", direct=True, development=development,
+                          qualifiers=_from(server) if server and "rubygems.org" not in server else None)  # fmt: skip
     return _done(found)
 
 
@@ -308,21 +344,26 @@ def cargo(path: Path) -> Listing | None:
         here = here.parent
     tables = [data, *(_dict(t) for t in _dict(data.get("target")).values())]
     for table in tables:
-        for field, optional in (("dependencies", False), ("build-dependencies", True), ("dev-dependencies", True)):
+        for field in ("dependencies", "build-dependencies", "dev-dependencies"):
+            optional, development = field == "build-dependencies", field == "dev-dependencies"
             for name, wanted in _dict(table.get(field)).items():
-                entry = _dict(wanted)
+                entry = stated = _dict(wanted)
                 if entry.get("workspace") is True:
                     wanted = shared.get(name, "*")
                     entry = _dict(wanted)
                 real = _str(entry.get("package")) or name
                 if git := _str(entry.get("git")):
-                    _git(found, git, _str(entry.get("rev")) or _str(entry.get("tag")) or _str(entry.get("branch")), real, optional=optional)
+                    _git(found, git, _str(entry.get("rev")) or _str(entry.get("tag")) or _str(entry.get("branch")), real,
+                         optional=optional, development=development)  # fmt: skip
                     continue
                 text = str(entry.get("version") or ("" if entry.get("path") else "*")) if entry else str(wanted)
                 if text and not entry.get("path"):
                     exact = exact_version(text) if text.strip().startswith("=") else None
-                    found.package("cargo", real, exact, wanted=text, direct=True, optional=optional,
+                    found.package("cargo", real, exact, wanted=text, direct=True, optional=optional, development=development,
                                   qualifiers=_from(entry.get("registry") or entry.get("registry-index")))  # fmt: skip
+                    if not development:
+                        found.ask_for("cargo", real, [*_names(entry.get("features")), *_names(stated.get("features")),
+                                                      *([] if entry.get("default-features") is False else ["default"])])  # fmt: skip
     return _done(found)
 
 
@@ -332,7 +373,7 @@ def pubspec(path: Path) -> Listing | None:
     if name := _str(data.get("name")):
         found.own.append(("pub", name))
     if not _locked(path, "pubspec.lock"):
-        for field, optional in (("dependencies", False), ("dev_dependencies", True)):
+        for field, development in (("dependencies", False), ("dev_dependencies", True)):
             for name, wanted in _dict(data.get(field)).items():
                 entry = _dict(wanted)
                 if entry.get("sdk") or entry.get("path"):
@@ -340,12 +381,12 @@ def pubspec(path: Path) -> Listing | None:
                 if git := entry.get("git"):
                     url = git if isinstance(git, str) else _str(_dict(git).get("url"))
                     if url:
-                        _git(found, url, _str(_dict(git).get("ref")), name, optional=optional)
+                        _git(found, url, _str(_dict(git).get("ref")), name, development=development)
                     continue
                 text = str(entry.get("version") if entry else wanted if wanted is not None else "any")
                 hosted = entry.get("hosted")
                 url = hosted if isinstance(hosted, str) else _dict(hosted).get("url")
-                found.package("pub", name, exact_version(text), wanted=text, direct=True, optional=optional, qualifiers=_from(url))
+                found.package("pub", name, exact_version(text), wanted=text, direct=True, development=development, qualifiers=_from(url))
     return _done(found)
 
 
@@ -355,18 +396,18 @@ def mix(path: Path) -> Listing | None:
     text = re.sub(r"(?<![\"\w])#[^\n]*", "", _text(path))
     body = re.search(r"\bdefp?\s+deps\b.*?(?=\n  end)", text, re.S)
     found = Listing("Elixir", path)
+    only = {name: development for name, _, development in mix_dependencies(text)}
     for name, more in re.findall(r"\{\s*:(\w+)\s*,\s*([^{}]*)\}", body[0] if body else ""):
-        optional = bool(re.search(r"\bonly:\s*\[?\s*:(?:dev|test|docs)", more)) and ":prod" not in more
         if re.search(r"\b(?:path|in_umbrella):", more):
             continue
         if git := re.search(r"\b(git|github):\s*\"([^\"]+)\"", more):
             ref = re.search(r"\b(?:ref|tag|branch):\s*\"([^\"]+)\"", more)
-            _git(found, git[2] if git[1] == "git" else f"https://github.com/{git[2]}", ref[1] if ref else None, name, optional=optional)
+            _git(found, git[2] if git[1] == "git" else f"https://github.com/{git[2]}", ref[1] if ref else None, name, development=only.get(name, False))
             continue
         wanted = re.match(r"\"([^\"]+)\"", more)
         private = re.search(r"\b(?:repo|organization):\s*\"([^\"]+)\"", more)
         found.package("hex", name, exact_version(wanted[1]) if wanted else None, wanted=wanted[1] if wanted else "*", direct=True,
-                      optional=optional, qualifiers=_from(private[1]) if private else None)  # fmt: skip
+                      development=only.get(name, False), qualifiers=_from(private[1]) if private else None)  # fmt: skip
     return _done(found)
 
 
@@ -425,17 +466,24 @@ def cpanfile(path: Path) -> Listing | None:
     if _locked(path, "cpanfile.snapshot"):
         return None
     found = Listing("Perl", path)
-    depth = 0
-    for line in re.sub(r"#[^\n]*", "", _text(path)).splitlines():
-        if re.match(r"\s*(?:on|feature)\b.*(?:\{|sub)", line):
-            depth += bool(re.search(r"test|develop|build|configure", line))
-        elif re.match(r"\s*\}", line) and depth:
-            depth -= 1
-        elif m := re.match(r"\s*(?:requires|recommends)\s*\(?\s*[\"']([\w:]+)[\"'](?:\s*(?:=>|,)\s*[\"']?([^\"';)]+))?", line):
+    phases: list[str] = []
+    text = re.sub(r"\bsub\s*\{", "sub {", re.sub(r"#[^\n]*", "", _text(path)))
+    for line in text.splitlines():
+        inside = phases
+        if opened := re.match(r"\s*(?:on|feature)\b[^{]*(?:\{|sub\b\s*\{?)", line):
+            phase = re.search(r"test|develop|build|configure", opened[0])
+            inside, line = [*phases, phase[0] if phase else ""], line[opened.end() :]
+            if line.count("}") <= line.count("{"):  # else all of it is on this line
+                phases = inside
+        elif re.match(r"\s*\}", line):
+            phases = phases[:-1]
+        elif re.search(r"\{\s*$", line):
+            phases = [*phases, ""]
+        for m in re.finditer(r"(?:^|;)\s*(?:requires|recommends)\s*\(?\s*[\"']([\w:]+)[\"'](?:\s*(?:=>|,)\s*[\"']?([^\"';)]+))?", line):
             if m[1] != "perl":  # a module, whose distribution most often has its name
                 wanted = (m[2] or "*").strip()
                 found.package("cpan", m[1].replace("::", "-"), exact_version(wanted[2:]) if wanted.startswith("==") else None,
-                              wanted=wanted, direct=True, optional=depth > 0)  # fmt: skip
+                              wanted=wanted, direct=True, optional=any(inside), development=bool({"test", "develop"} & {*inside}))  # fmt: skip
     return _done(found)
 
 
@@ -445,14 +493,14 @@ def shard(path: Path) -> Listing | None:
     data = _yaml(path)
     found = Listing("Crystal", path)
     hosts = {"github": "https://github.com/", "gitlab": "https://gitlab.com/", "bitbucket": "https://bitbucket.org/", "git": ""}
-    for field, optional in (("dependencies", False), ("development_dependencies", True)):
+    for field, development in (("dependencies", False), ("development_dependencies", True)):
         for name, entry in _dict(data.get(field)).items():
             entry = _dict(entry)
             place = next((hosts[h] + str(entry[h]) for h in hosts if entry.get(h)), None)
             wanted = str(entry.get("version") or "*")
             ref = next((str(entry[k]) for k in ("tag", "commit", "branch") if entry.get(k)), None) or exact_version(wanted)
             if place:
-                found.repository(place, ref, name=name, wanted=None if ref else wanted, direct=True, optional=optional)
+                found.repository(place, ref, name=name, wanted=None if ref else wanted, direct=True, development=development)
     return _done(found)
 
 
@@ -503,10 +551,10 @@ def gleam_toml(path: Path) -> Listing | None:
     if _locked(path, "manifest.toml"):
         return None
     found = Listing("Gleam", path)
-    for field, optional in (("dependencies", False), ("dev-dependencies", True), ("dev_dependencies", True)):
+    for field, development in (("dependencies", False), ("dev-dependencies", True), ("dev_dependencies", True)):
         for name, wanted in _dict(data.get(field)).items():
             if isinstance(wanted, str):
-                found.package("hex", name, exact_version(wanted), wanted=wanted, direct=True, optional=optional)
+                found.package("hex", name, exact_version(wanted), wanted=wanted, direct=True, development=development)
     return _done(found)
 
 
@@ -526,12 +574,12 @@ def wally_toml(path: Path) -> Listing | None:
         return None
     data = _dict(_toml(path))
     found = Listing("Wally", path)
-    for field, optional in (("dependencies", False), ("server-dependencies", False), ("dev-dependencies", True)):
+    for field, development in (("dependencies", False), ("server-dependencies", False), ("dev-dependencies", True)):
         for wanted in _dict(data.get(field)).values():
             name, _, asked = str(wanted).partition("@")
             if "/" in name:
                 exact = exact_version(asked) if asked.startswith("=") else None
-                found.package("generic", name, exact, wanted=asked or "*", direct=True, optional=optional)
+                found.package("generic", name, exact, wanted=asked or "*", direct=True, development=development)
     return _done(found)
 
 

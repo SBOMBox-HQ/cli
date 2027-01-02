@@ -80,6 +80,7 @@ def check_compliance(
     Returns:
         A :class:`ComplianceResult` with per-requirement findings.
     """
+    sbom = sbom.flat()
     profile_data = load_profile(profile)
     profile_name = profile_data.get("name", profile)
     profile_version = profile_data.get("version", "")
@@ -159,6 +160,14 @@ def load_profile(profile: str) -> dict[str, Any]:
 # --------------------------------------------------------- internals
 
 
+#: Checks of what each component has.
+_ABOUT_COMPONENTS = frozenset(
+    "name_present version_present purl_present supplier_present hashes_present licenses_present identifier_present "
+    "hash_algorithm dependency_coverage support_level end_of_support".split()
+)
+_FIX_EMPTY = "Check that the generator found the project's lockfile. If the software has no dependencies, the SBOM has to say so, as SBOMBox CLI 0.1.6 and later write it."
+
+
 def _evaluate_requirement(sbom: Sbom, req: dict[str, Any]) -> RequirementResult:
     """Run a single requirement check against *sbom*."""
     req_id = req.get("id", "unknown")
@@ -178,6 +187,21 @@ def _evaluate_requirement(sbom: Sbom, req: dict[str, Any]) -> RequirementResult:
             message=f"Unknown check function: {check_fn_name}",
         )
 
+    if not sbom.components and check_fn_name in _ABOUT_COMPONENTS:
+        # Every one of none passes; whether that is right depends on whether the SBOM says there are none.
+        none = sbom.has_no_dependencies
+        return RequirementResult(
+            id=req_id,
+            title=title,
+            section_ref=section_ref,
+            level=level,
+            status="pass" if none else "fail",
+            message=(
+                "Not applicable: the SBOM says the software has no dependencies." if none
+                else "The SBOM lists no components and does not say that there are none."
+            ),
+            fix_hint=None if none else _FIX_EMPTY,
+        )  # fmt: skip
     return check_fn(sbom, req)
 
 
@@ -324,7 +348,7 @@ def _check_licenses_present(sbom: Sbom, req: dict[str, Any]) -> RequirementResul
 
 def _check_dependency_graph(sbom: Sbom, req: dict[str, Any]) -> RequirementResult:
     """Check that a dependency graph is present."""
-    has_graph = len(sbom.dependencies) > 0
+    has_graph = len(sbom.dependencies) > 0 or sbom.has_no_dependencies
     return RequirementResult(
         id=req.get("id", ""),
         title=req.get("title", ""),
@@ -333,7 +357,10 @@ def _check_dependency_graph(sbom: Sbom, req: dict[str, Any]) -> RequirementResul
         status="pass" if has_graph else "fail",
         affected=len(sbom.dependencies),
         total=max(len(sbom.components), 1),
-        message=f"Dependency graph has {len(sbom.dependencies)} entries." if has_graph else "No dependency graph found.",
+        message=(
+            "The SBOM says the software has no dependencies." if sbom.has_no_dependencies
+            else f"Dependency graph has {len(sbom.dependencies)} entries." if has_graph else "No dependency graph found."
+        ),
         fix_hint="Include a dependency graph in the SBOM." if not has_graph else None,
     )
 
@@ -381,7 +408,7 @@ def _check_no_embedded_vulns(sbom: Sbom, req: dict[str, Any]) -> RequirementResu
         status="pass" if vuln_count == 0 else "partial",
         affected=0 if vuln_count else 1,
         total=1,
-        message=f"No embedded vulnerabilities." if vuln_count == 0 else f"{vuln_count} embedded vulnerability claims found.",
+        message="No embedded vulnerabilities." if vuln_count == 0 else f"{vuln_count} embedded vulnerability claims found.",
         fix_hint="Remove embedded vulnerability claims; use advisory sources instead." if vuln_count else None,
     )
 

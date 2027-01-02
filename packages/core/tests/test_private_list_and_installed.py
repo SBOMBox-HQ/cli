@@ -201,9 +201,10 @@ def test_nuget_and_maven_copies_are_read_from_the_users_cache(tmp_path: Path, pu
 
 @pytest.mark.parametrize("version", ["..", "../../../secret", "1.0.0/../../x"])
 def test_a_version_cannot_lead_out_of_the_cache(tmp_path: Path, version: str) -> None:
-    from sbombox_core.generate.installed import _nuspec, _pom
+    from sbombox_core.generate.installed import JavaCopies, _nuspec
 
     _write(Path.home(), {"secret/billing.nuspec": NUSPEC, ".nuget/billing.nuspec": NUSPEC})
     assert _nuspec("billing", version) is None
-    assert _pom("com.acme", "billing", version) is None
-    assert _pom("com..acme", "billing", "1.0.0") is None
+    here = JavaCopies(tmp_path)
+    assert here.pom("com.acme", "billing", version) is None
+    assert here.pom("com..acme", "billing", "1.0.0") is None

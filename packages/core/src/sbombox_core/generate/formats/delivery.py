@@ -14,6 +14,7 @@ from sbombox_core.generate.formats.languages import _tables, _text, _yaml
 from sbombox_core.generate.formats.listing import Listing, exact_version
 from sbombox_core.generate.lockfiles import _dict, _json, _str, _yaml_documents
 from sbombox_core.model.component import Component, ComponentType
+from sbombox_core.util.substitute import substitute
 
 # ------------------------------------------------------------------ container images
 
@@ -47,10 +48,7 @@ def add_image(found: Listing, reference: str, *, optional: bool = False, direct:
 def _fill(text: str, values: dict[str, str]) -> str:
     """Put in the values of ``$NAME``, ``${NAME}`` and ``${NAME:-default}``."""
     for _ in range(5):
-        new = re.sub(
-            r"\$\{(\w+)(?::?-([^}]*))?\}|\$(\w+)",
-            lambda m: values.get(m[1] or m[3]) or m[2] or m[0], text,
-        )  # fmt: skip
+        new = substitute(r"\$\{(\w+)(?::?-([^}]*))?\}|\$(\w+)", lambda m: values.get(m[1] or m[3]) or m[2] or m[0], text)
         if new == text:
             break
         text = new
@@ -83,7 +81,8 @@ def dockerfile(path: Path) -> Listing | None:
             copied.setdefault(len(stages) - 1, set()).add(m[1].lower())
         elif word.upper() in ("ARG", "ENV") and stages:
             for name, value in re.findall(r"(\w+)=(\"[^\"]*\"|'[^']*'|\S*)", rest) or [tuple(rest.partition(" ")[::2])]:
-                inside[name] = _fill(value.strip().strip("\"'"), {**values, **inside})
+                value = _fill(value.strip().strip("\"'"), {**values, **inside})
+                inside[name] = re.sub(rf"\$\{{{re.escape(name)}\}}|\${re.escape(name)}(?!\w)", "", value)  # what the image had before
                 settings.setdefault(len(stages) - 1, {})[name] = inside[name]
         elif word.upper() in ("RUN", "ADD") and stages:
             commands.setdefault(len(stages) - 1, []).append(_shell(rest, {**values, **inside}))
@@ -476,12 +475,12 @@ def ci(path: Path) -> Listing | None:
     for name, version in re.findall(r"^\s*(?:-\s+)?\w+\s*:\s*[\"']?((?:circleci|[\w-]+)/[\w-]+)@([\d.]+)", text, re.M):
         if "circleci" in path.as_posix():
             found.package("generic", name, version, optional=True, direct=True)
-    for step in re.findall(r"^\s*(?:-\s+)?uses\s*:[ \t]*[\"']?([^\s\"'#]+)", text, re.M):
+    for step, comment in re.findall(r"^\s*(?:-\s+)?uses\s*:[ \t]*[\"']?([^\s\"'#]+)[\"']?[ \t]*(#[^\n]*)?", text, re.M):
         if step.startswith("docker://"):
             add_image(found, step, optional=True)
         elif m := re.fullmatch(r"([\w.-]+)/([\w.-]+)(/[^@]*)?@([\w./+-]+)", step):
             if m[1] not in (".", ".."):
-                _action(found, *m.groups())
+                _action(found, *m.groups(), comment)
     for source, version in re.findall(r"^\s*-\s+component\s*:\s*[\"']?([\w./-]+)@([\w.~-]+)", text, re.M):
         host, _, rest = source.partition("/")
         found.repository(f"https://{host}/{rest.rpartition('/')[0]}", version, optional=True)
@@ -508,8 +507,14 @@ def actions_lock(path: Path) -> Listing | None:
     return found.finish() if found.components else None
 
 
-def _action(found: Listing, owner: str, name: str, folder: str | None, version: str) -> None:
-    """A GitHub action or shared workflow. Two in one repository are one package."""
+def _action(found: Listing, owner: str, name: str, folder: str | None, version: str, comment: str = "") -> None:
+    """A GitHub action or shared workflow. Two in one repository are one package.
+
+    One pinned to a commit has its release in a comment, as in ``@3d3c42e # v7.0.1``.
+    That is what advisories name, and what Syft writes: with the commit the action would be listed twice.
+    """
+    if re.fullmatch(r"[0-9a-f]{40}", version) and (stated := re.match(r"#\s*(?:pin@|tag=)?(v?\d+(?:\.[\w-]+)*)\s*$", comment)):
+        version = stated[1]
     purl = PackageURL("github", owner, name, version).to_string()
     found.add(Component(name=name, group=owner, version=version, purl=purl), key=f"{owner}/{name}", optional=True, direct=True)
 

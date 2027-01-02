@@ -2,6 +2,7 @@
 from __future__ import annotations
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 app = typer.Typer(help="Manage projects.")
@@ -17,7 +18,7 @@ def list_projects() -> None:
     try:
         projects = client.list_projects()
     except Exception as exc:
-        console.print(f"[red]Error:[/red] {exc}")
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(code=getattr(exc, "exit_code", 3))
     table = Table(title="Projects")
     table.add_column("ID", style="dim")

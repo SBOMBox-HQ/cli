@@ -7,6 +7,7 @@ from typing import Any
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 app = typer.Typer(help="Upload SBOMs.")
 console = Console(stderr=True)
@@ -48,7 +49,7 @@ def upload(
         try:
             grant = exchange_ci_token(config.api_url, project_id, user_agent=user_agent())
         except CiAuthError as exc:
-            console.print(f"[red]Authentication failed:[/red] {exc}")
+            console.print(f"[red]Authentication failed:[/red] {escape(str(exc))}")
             raise typer.Exit(code=exc.exit_code or EXIT_AUTH) from exc
         config.token = grant["access_token"]
         provenance = grant.get("provenance") or {}
@@ -83,14 +84,14 @@ def upload(
                 bundle=bundle,
             )
         except ApiError as exc:
-            console.print(f"[red]Upload failed:[/red] {exc}")
+            console.print(f"[red]Upload failed:[/red] {escape(str(exc))}")
             raise typer.Exit(code=exc.exit_code) from exc
         if wait_timeout is not None and result.get("id"):
             console.print("Waiting for SBOMBox to check the SBOM...")
             try:
                 result["gate"] = client.wait_for_gate(project_id, str(result["id"]), timeout=wait_timeout)
             except ApiError as exc:
-                console.print(f"[red]Could not read the gate result:[/red] {exc}")
+                console.print(f"[red]Could not read the gate result:[/red] {escape(str(exc))}")
                 raise typer.Exit(code=exc.exit_code) from exc
         return result
 
@@ -107,7 +108,7 @@ def report_gate(gate: dict[str, Any]) -> None:
     for rule in gate.get("gates") or []:
         if not rule.get("passed"):
             console.print(
-                f"  - {rule.get('rule')}: required {rule.get('required')}, actual {rule.get('actual')}"
+                f"  - {rule.get('rule')}: required {rule.get('required')}, " + (str(rule["reason"]) if rule.get("actual") is None and rule.get("reason") else f"actual {rule.get('actual')}")
             )
 
 

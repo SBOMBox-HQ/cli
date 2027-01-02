@@ -174,7 +174,8 @@ class TestWorkspaces:
         assert "pkg:npm/forced@3.0.0" not in found  # only a development tool needs it
         assert not any("demo" in purl for purl in found)
         assert found["pkg:npm/%40s/c@1.0.0"].properties[SOURCE_PROPERTY] == name
-        assert details.added == len(found) - 2
+        assert "pkg:npm/tool@1.0.0" not in found  # for development, though the generator does not say where it is from
+        assert details.added == len(found) - 1
         graph = {d.ref: set(d.depends_on) for d in sbom.dependencies}
         assert {"pkg:npm/b@2.0.0", "pkg:npm/forced@2.0.0"} <= graph[a]
         assert {a, "pkg:npm/b@1.0.0", "pkg:npm/%40s/c@1.0.0"} <= graph["root"]
@@ -282,11 +283,35 @@ def test_licences_are_asked_for_in_bulk(works: bool) -> None:
 
     wanted = [("cargo", None, f"crate{n}", "1.0.0", {"license"}) for n in range(150)]
     with RegistryClient(httpx.Client(transport=httpx.MockTransport(handler))) as client:
-        prefetch([*wanted, ("npm", None, "left-pad", "1.0.0", {"license"})], client)
+        prefetch([*wanted, ("npm", None, "left-pad", "1.0.0", {"license", "hash"})], client)
         found = [lookup(*w[:4], client, set(w[4])).licenses for w in wanted]
     assert len(requests) == (2 if works else 152)
     assert found == [[] if works and n == 0 else ["MIT"] for n in range(150)]
     assert not any(b"left-pad" in r.content for r in requests)
+
+
+def test_npm_asks_the_registry_only_for_what_the_batch_does_not_say() -> None:
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(str(request.url))
+        if request.method == "POST":
+            known = {"licenses": ["MIT"], "links": [{"label": "SOURCE_REPO", "url": "git+https://github.com/acme/tools.git"}]}
+            keys = [r["versionKey"] for r in json.loads(request.content)["requests"]]
+            return httpx.Response(200, json={"responses": [
+                {"request": {"versionKey": k}, "version": {} if k["name"] == "p3" else known} for k in keys
+            ]})  # fmt: skip
+        return httpx.Response(200, json={"license": "ISC", "author": {"name": "Ada"}, "dist": {"integrity": "sha512-" + "A" * 86 + "=="}})
+
+    needs = {"license", "supplier"}
+    with RegistryClient(httpx.Client(transport=httpx.MockTransport(handler))) as client:
+        prefetch([("npm", None, f"p{n}", "1.0.0", needs) for n in range(60)], client)
+        found = [lookup("npm", None, f"p{n}", "1.0.0", client, set(needs)) for n in range(60)]
+        assert asked[1:] == ["https://registry.npmjs.org/p3/1.0.0"]
+        assert {(f.licenses[0], f.supplier) for f in found} == {("MIT", "acme"), ("ISC", "Ada")}
+        # A digest only the registry has, and its one answer has the rest.
+        fact = lookup("npm", None, "other", "1.0.0", client, {*needs, "hash"})
+        assert fact.hash and (fact.licenses, fact.supplier) == (["ISC"], "Ada") and len(asked) == 3
 
 
 def test_a_pattern_with_stars_is_not_a_comment() -> None:

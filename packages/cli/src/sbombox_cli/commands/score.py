@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 app = typer.Typer(help="Score SBOM quality.")
@@ -21,10 +22,12 @@ def score(
         sbom = load(sbom_path.read_bytes())
         result = core_score(sbom)
     except Exception as exc:
-        console.print(f"[red]Scoring failed:[/red] {exc}")
+        console.print(f"[red]Scoring failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=4)
     if format == "json":
         console.print_json(json.dumps(result.model_dump(), default=str))
+    elif not result.graded:
+        console.print("[bold]Not graded:[/bold] the SBOM lists no components" + (", and says the software has no dependencies." if result.states_no_dependencies else "."))
     elif format == "detailed":
         table = Table(title="SBOM Score (Detailed)")
         table.add_column("Category", style="cyan")
@@ -49,6 +52,12 @@ def score(
         console.print(f"\n[bold]Total: {result.total:.1f}/10 - Grade: {result.grade.value}[/bold]")
     else:
         console.print(f"[bold]Score: {result.total:.1f}/10 - Grade: {result.grade.value}[/bold]")
-    if fail_under > 0 and result.total < fail_under:
-        console.print(f"[red]Score {result.total:.1f} is below threshold {fail_under}.[/red]")
+    if not result.meets(fail_under):
+        if result.graded:
+            console.print(f"[red]Score {result.total:.1f} is below threshold {fail_under}.[/red]")
+        else:
+            console.print(
+                "[red]--fail-under needs a score, or an SBOM that says there are no dependencies.[/red] "
+                "Check that the generator found the project's lockfile."
+            )
         raise typer.Exit(code=1)

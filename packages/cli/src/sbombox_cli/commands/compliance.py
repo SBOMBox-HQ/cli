@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 app = typer.Typer(help="Check SBOM compliance.")
@@ -32,7 +33,7 @@ def compliance(
         sbom = load(sbom_path.read_bytes())
         result = check_compliance(sbom, profile=profile)
     except Exception as exc:
-        console.print(f"[red]Compliance check failed:[/red] {exc}")
+        console.print(f"[red]Compliance check failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=4)
     if format == "json":
         console.print_json(json.dumps(result.model_dump(), default=str))

@@ -6,6 +6,7 @@ import re
 from typing import TYPE_CHECKING, Any
 
 from sbombox_core.model.component import ComponentType
+from sbombox_core.parse.spdx import OUR_NAMESPACE as NAMESPACE
 from sbombox_core.serialize._common import (
     LicenseTexts,
     acknowledgement,
@@ -44,7 +45,6 @@ _PURPOSE = {
 }
 #: Purposes only SPDX has, kept as the document they came from had them.
 _OTHER_PURPOSES = frozenset({"SOURCE", "ARCHIVE", "INSTALL", "OTHER"})
-NAMESPACE = "https://sbombox.com/spdx/"
 
 
 def to_spdx_json(sbom: Sbom) -> dict[str, Any]:
@@ -85,12 +85,23 @@ def to_spdx_json(sbom: Sbom) -> dict[str, Any]:
         relate("SPDXRef-DOCUMENT", "DESCRIBES", ids.of(root))
     for component in sbom.components:
         add(component, root if root is not None and not root.components else None)
+    if root is None and len(packages) > 1:  # SPDX wants to know what the document is about: all of them
+        for ref in dict.fromkeys(ids.of(c) for c in sbom.components):
+            relate("SPDXRef-DOCUMENT", "DESCRIBES", ref)
     for dependency in sbom.dependencies:
         for target in dependency.depends_on:
             relate(ids.ref(dependency.ref), "DEPENDS_ON", ids.ref(target))
-    if licences.custom:
+    if root is not None and sbom.has_no_dependencies:
+        relate(ids.of(root), "DEPENDS_ON", "NONE")
+    if definitions := licences.definitions():
         doc["hasExtractedLicensingInfos"] = [
-            {"licenseId": ref, "name": name, "extractedText": text} for ref, (name, text) in licences.custom.items()
+            {"licenseId": ref, "name": name or "NOASSERTION", "extractedText": text}
+            for ref, (name, text) in definitions.items()
+        ]
+    if licences.documents:
+        doc["externalDocumentRefs"] = [
+            {"externalDocumentId": ref, "spdxDocument": d.uri, "checksum": {"algorithm": d.algorithm, "checksumValue": d.digest}}
+            for ref, d in licences.documents.items()
         ]
     return doc
 

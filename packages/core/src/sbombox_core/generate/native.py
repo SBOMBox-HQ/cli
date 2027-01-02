@@ -33,6 +33,7 @@ from sbombox_core.model.component import Component
 from sbombox_core.util.cpes import known_cpe
 from sbombox_core.util.license_text import license_in
 from sbombox_core.util.links import add_source_link, repository_url
+from sbombox_core.util.substitute import substitute
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -56,11 +57,11 @@ _BUILD_FILES = (
 )  # fmt: skip
 _BUILD_ENDINGS = (".sln", ".slnx", ".vcxproj", ".pro")
 _SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "build", "out", "_deps"}
-_TEST_DIRS = re.compile(r"(?i)(?:unit[_-]?)?tests?|examples?|samples?|benchmarks?|fuzz(?:ing|ers?)?")
+_TEST_DIRS = re.compile(r"(?i)(?:unit[_-]?)?tests?|examples?|samples?|benchmarks?|benches|fuzz(?:ing|ers?)?")
 #: Tools for testing and building, which are not part of what is shipped.
 _TOOLS = {
     "googletest", "gtest", "googlemock", "catch2", "doctest", "benchmark", "google-benchmark", "vcpkg", "cmock",
-    "unity", "cmocka", "greatest", "cpputest", "trompeloeil", "fakeit", "libfuzzer", "clang-format", "run-clang-format",
+    "unity", "cmocka", "greatest", "cpputest", "trompeloeil", "fakeit", "libfuzzer", "libprotobuf-mutator", "nuget", "nuget_exe", "clang-format", "run-clang-format",
 }  # fmt: skip
 
 
@@ -201,6 +202,30 @@ def read_submodules(root: Path) -> Any:
     return found.finish() if found.components else None
 
 
+def read_fetched(root: Path) -> Any:
+    """What the CMake scripts of a project fetch that is not built as C or C++ at its root, as a ``Listing``."""
+    from sbombox_core.generate.formats.listing import Listing
+
+    if is_native(root):
+        return None
+    scripts = [
+        (path, text) for path, text in _cmake_scripts(root, {s.path for s in _submodules(root)})
+        if not any(_OTHERS_CODE.fullmatch(part) for part in path.relative_to(root).parts[:-2])
+    ]  # fmt: skip
+    if not scripts:
+        return None
+    found = Listing("CMake", scripts[0][0])
+    shared = _settings(root)
+    for path, text in scripts:
+        for component in _fetched(text, shared):
+            found.add(component, key=component.purl or component.name, direct=True)
+    return found.finish() if found.components else None
+
+
+#: Folders with whole projects of others. A script right in one, as in ``cmake/external``, is the project's own.
+_OTHERS_CODE = re.compile(r"(?i)third[_-]?party|3rd[_-]?party|external|vendor(?:ed)?|deps|extern")
+
+
 @dataclass
 class _Submodule:
     path: str
@@ -301,7 +326,7 @@ def _fetched(text: str, shared: dict[str, str] | None = None) -> Iterator[Compon
 
     def fill(value: str) -> str:
         for _ in range(5):
-            value = re.sub(r"\$\{([\w.-]+)\}", lambda m: values.get(m[1], m[0]), value)
+            value = substitute(r"\$\{([\w.-]+)\}", lambda m: values.get(m[1], m[0]), value)
         return value
 
     for m in _CALL.finditer(text):
@@ -324,10 +349,14 @@ def _cpm_short(text: str) -> Component | None:
     return _of_branch(_from_repository(f"https://{host}/{m[2]}", m[3]), m[3])
 
 
+#: Such as ``UPDATE_COMMAND``, where the value before it was left empty.
+_KEYWORD = re.compile(r"[A-Z]+(?:_[A-Z]+)+")
+
+
 def _declared(words: list[str], *, cpm: bool) -> Component | None:
     keys = {"GIT_REPOSITORY", "GIT_TAG", "URL", "URL_HASH", "URL_MD5", "NAME", "VERSION", "GITHUB_REPOSITORY",
             "GITLAB_REPOSITORY", "BITBUCKET_REPOSITORY"}  # fmt: skip
-    given = {k: v for k, v in zip(words, words[1:], strict=False) if k in keys and v not in keys}
+    given = {k: v for k, v in zip(words, words[1:], strict=False) if k in keys and v not in keys and not _KEYWORD.fullmatch(v)}
     name = given.get("NAME") if cpm else words[0] if words else None
     address = given.get("GIT_REPOSITORY")
     for key, host in (("GITHUB", "github.com"), ("GITLAB", "gitlab.com"), ("BITBUCKET", "bitbucket.org")):
@@ -355,7 +384,26 @@ def _of_branch(component: Component, branch: str | None) -> Component:
     return component
 
 
+#: A file where a Maven repository keeps it: ``/maven2/org/slf4j/slf4j-api/2.0.17/slf4j-api-2.0.17.jar``.
+_IN_MAVEN = re.compile(
+    r"(https?://[^/]+(?:/[\w.-]+)*?/(?:maven2|maven-central|m2|maven/[\w-]+|repository/[\w-]+|content/(?:groups|repositories)/[\w-]+))"
+    r"/((?:[\w-]+/)+)([\w.-]+)/([\w.+-]+)/\3-\4(?:-[\w.-]+)?\.(?:jar|aar)$"
+)
+#: Those that have what Maven Central or Google's repository has.
+_USUAL_MAVEN = re.compile(
+    r"https?://(?:repo1?\.maven\.(?:apache\.)?org/maven2|maven-central[\w.-]*\.googleapis\.com/maven2|"
+    r"cache-redirector\.jetbrains\.com/(?:maven-central|dl\.google\.com/.+)|dl\.google\.com/.+|maven\.google\.com/.+)"
+)
+
+
 def _from_archive(url: str, name: str | None) -> Component:
+    if m := _IN_MAVEN.match(url):
+        elsewhere = None if _USUAL_MAVEN.fullmatch(m[1]) else {"repository_url": m[1]}
+        group = m[2].rstrip("/").replace("/", ".")
+        return Component(
+            name=m[3], group=group, version=m[4], purl=PackageURL("maven", group, m[3], m[4], elsewhere).to_string(),
+            external_references=[ExternalReference(type="distribution", url=url)],
+        )  # fmt: skip
     m = re.match(r"https://github\.com/([\w.-]+/[\w.-]+)/(?:archive/(?:refs/tags/)?|releases/download/)([^/]+)", url)
     if m:
         return _from_repository(f"https://github.com/{m[1]}", re.sub(r"\.(?:zip|tgz|tar\.\w+)$", "", m[2]))

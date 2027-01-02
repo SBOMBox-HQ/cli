@@ -23,6 +23,10 @@ somewhere else. In order:
    repository that comes after Maven Central is the one exception: Gradle has
    asked Maven Central about every package first, so we ask there too, and
    nowhere else unless it has the package (see :mod:`sbombox_core.generate.gradle`).
+   A Java package everyone knows of, such as Guava, is looked up as well, if the
+   build asks Maven Central besides those other repositories: its name gives nothing
+   away. The names are in ``data/maven-public.txt.gz``. The same goes for what
+   a POM on Maven Central names.
 4. A package in no lockfile that could be read is not looked up if there is one
    that could not.
 
@@ -42,16 +46,19 @@ Files are only parsed, never executed, and symlinks are not followed.
 from __future__ import annotations
 
 import fnmatch
+import gzip
 import os
 import re
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from functools import cache, cached_property, partial
+from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
 
 from sbombox_core.enrich.language_registries import GENERIC_HOSTS
-from sbombox_core.generate.gradle import GradleRepository, gradle_repositories
+from sbombox_core.generate.gradle import GradleRepository, gradle_repositories, without_comments
 from sbombox_core.generate.lockfiles import (
     ELSEWHERE,
     LOCKFILES,
@@ -70,9 +77,11 @@ from sbombox_core.generate.python import LockedRelease, _read_text, canonical_na
 from sbombox_core.generate.scala import CLOJARS, JVM_BUILDS
 from sbombox_core.generate.scala import repositories as jvm_repositories
 from sbombox_core.util.purl import parse_purl
+from sbombox_core.util.substitute import substitute
 
 if TYPE_CHECKING:
     from sbombox_core.generate.eclipse import EclipseProject
+    from sbombox_core.generate.formats.listing import Listing
     from sbombox_core.model.component import Component
 
 __all__ = ["MIRRORS_ENV", "PackageSources", "ProjectFiles", "purl_origins"]
@@ -88,7 +97,7 @@ PRIVATE_SETTING = "GOPRIVATE"
 LISTED = "your private_packages list"
 
 #: Most files of interest read in one project; a lockfile beyond it counts as unreadable.
-MAX_FILES = 2000
+MAX_FILES = 20_000
 _SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__"}
 _MANIFESTS = {
     "package.json", ".npmrc", ".yarnrc", ".yarnrc.yml", "bunfig.toml", "pnpm-workspace.yaml",
@@ -122,12 +131,14 @@ _PUBLIC_OWNERS = tuple(
         "kubernetes kubernetes-sigs helm cncf nixos nix-community bazelbuild bazel-contrib tree-sitter openzeppelin"
     ).split()
 )
+#: Microsoft's feeds for the build of .NET and Visual Studio, open to everyone.
+_MICROSOFT = ("pkgs.dev.azure.com/dnceng/public", "pkgs.dev.azure.com/azure-public/vside")
 #: Registries whose packages anyone can see, as host or host and path, by purl type.
 _PUBLIC: dict[str, tuple[str, ...]] = {
-    "npm": ("registry.npmjs.org", "registry.npmjs.com", "registry.yarnpkg.com", "npm.jsr.io"),
+    "npm": ("registry.npmjs.org", "registry.npmjs.com", "registry.yarnpkg.com", "npm.jsr.io", *_MICROSOFT),
     "cargo": ("github.com/rust-lang/crates.io-index", "index.crates.io"),
     "gem": ("rubygems.org", "index.rubygems.org"),
-    "nuget": ("api.nuget.org", "nuget.org", "www.nuget.org", "pkgs.dev.azure.com/dnceng/public", "dotnet.myget.org"),
+    "nuget": ("api.nuget.org", "nuget.org", "www.nuget.org", "dotnet.myget.org", *_MICROSOFT),
     "pub": ("pub.dev", "pub.dartlang.org"),
     "cocoapods": ("trunk", "cdn.cocoapods.org", "github.com/cocoapods/specs", "github.com/cocoapods/specs.git"),
     "conda": ("conda.anaconda.org", "repo.anaconda.com", "repo.prefix.dev", "prefix.dev/conda-forge", "prefix.dev/bioconda"),
@@ -148,7 +159,7 @@ _PUBLIC: dict[str, tuple[str, ...]] = {
         *(url.removeprefix("https://").rstrip("/") for url in _CENTRAL), "central.sonatype.com", "oss.sonatype.org",
         "s01.oss.sonatype.org", "maven.google.com", "dl.google.com", "plugins.gradle.org", "repo.spring.io",
         "jcenter.bintray.com", "repository.apache.org", "repo.eclipse.org", "packages.confluent.io",
-        "repo.jenkins-ci.org/public", "repo.jenkins-ci.org/releases", "repository.jboss.org/nexus/content/groups/public",
+        "repo.jenkins-ci.org/public", "repo.jenkins-ci.org/releases", "repository.jboss.org",
         "maven.repository.redhat.com/ga", "repo.typesafe.com/typesafe/releases", "repo.clojars.org",
         "artifacts.elastic.co/maven", "repo.osgeo.org/repository/release", "maven.aliyun.com/repository/public",
         # Publishers that let anyone download from theirs
@@ -157,8 +168,12 @@ _PUBLIC: dict[str, tuple[str, ...]] = {
         "cache-redirector.jetbrains.com/maven-central", "cache-redirector.jetbrains.com/dl.google.com",
         "repo.gradle.org/gradle", "maven.mozilla.org/maven2", "api.mapbox.com/downloads/v2/releases/maven",
         "build.shibboleth.net", "build-artifacts.signal.org/libraries/maven", "repo.thingsboard.io/artifactory/libs-release-public",
-        "repo.akka.io/maven", "packages.atlassian.com/maven-public", "maven.atlassian.com/repository/public", "repo.papermc.io/repository",
+        "repo.akka.io/maven", "packages.atlassian.com/maven-public", "maven.artifacts.atlassian.com", "maven.atlassian.com/repository/public", "repo.papermc.io/repository",
         "maven.fabricmc.net", "maven.minecraftforge.net", "maven.neoforged.net/releases", "libraries.minecraft.net",
+        "splunk.jfrog.io/splunk/ext-releases-local", "openhab.jfrog.io/openhab", "packages.atlassian.com/maven-external",
+        "packages.atlassian.com/artifactory/maven-atlassian-all", "ci.opensearch.org", "download.jetbrains.com/teamcity-repository",
+        "redshift-maven-repository.s3-website-us-east-1.amazonaws.com", "repo.gradle.org/artifactory",
+        "builds.gradle.org/app/dsl-plugins-repository",
         "developer.huawei.com/repo", "repo.boundlessgeo.com", "repository.mulesoft.org/nexus/content/repositories/public",
     ),
 }  # fmt: skip
@@ -174,7 +189,18 @@ class ProjectFiles:
         self.from_registry: set[str | None] = set()
         #: Keys of the packages the project is, from manifests of other formats.
         self.own_formats: set[str] = set()
+        #: What the files of other formats list and which packages the project is, if they were read already.
+        self.formats_read: tuple[list[Listing], set[str]] | None = None
+        #: Whether folders of tests and examples have lockfiles, if that was looked for already.
+        self.tests_have_locks: bool | None = None
+        #: Keys of the gems the project has the code of.
+        self.own_gems: set[str] = set()
+        #: Purl type and name -> the extras or features that manifests without a lockfile ask for.
+        self.extras: dict[tuple[str, str], set[str]] = {}
+        #: NuGet package in lower case -> the folders of the projects without a lockfile that use it.
+        self.nuget_users: dict[str, set[Path]] = {}
         self._locks: list[Lockfile] | None = None
+        self._read: dict[Path, list[Lockfile]] = {}
         #: purl -> the files the generator found the package in, as ``/path/from/root``, where it says.
         self.located: dict[str, set[str]] = {}
         self.unreadable: set[str] = set()
@@ -182,6 +208,14 @@ class ProjectFiles:
         #: Whether tests and examples are wanted too.
         self.include_tests = False
         self.include_dev = False
+        #: Whether a Maven or Gradle build may be run to ask for its packages, and what those asked said, or why they did not.
+        self.use_build = False
+        self.built: dict[Path, Any] = {}
+        #: Every pip requirements file, and per lockfile and requirements file what in it only development needs.
+        self.requirements_files: list[Path] = []
+        self.only_development: dict[Path, set[tuple[str, str | None]]] = {}
+        #: Keys of the packages that only manifests without a lockfile have, for development.
+        self.declared_development: set[str] = set()
         #: What builds that have no lockfile need for tests only: group, name and version.
         self.development: set[tuple[str, str, str]] = set()
         #: What each of those needs, where that is known.
@@ -200,6 +234,8 @@ class ProjectFiles:
             for name in sorted(files):
                 key = name.lower() if name.lower() == "nuget.config" else name
                 requirements = name.startswith("requirements") and name.endswith((".txt", ".in"))
+                if name.endswith((".txt", ".in")) and ("requirements" in name or os.path.basename(directory) == "requirements"):
+                    self.requirements_files.append(Path(directory, name))
                 if name.endswith(_DOTNET_PROJECTS):
                     key = "dotnet project"
                 elif name in ("config.toml", "config") and os.path.basename(directory) == ".cargo":
@@ -251,18 +287,25 @@ class ProjectFiles:
     def locks(self) -> list[Lockfile]:
         """Every lockfile in the project, read once. ``uv.lock`` and other Python ones are not among them."""
         if self._locks is None:
-            self._locks = []
-            for path in self.named(*LOCKFILES):
-                found = read_lockfile(path)
-                self._locks += found
-                if not found:
-                    self.unreadable.add(_LOCK_TYPES[path.name])
+            self._locks = self.locks_named(*LOCKFILES)
         return self._locks
+
+    def locks_named(self, *names: str) -> list[Lockfile]:
+        """Those of :attr:`locks` in files with these names."""
+        locks: list[Lockfile] = []
+        for path in self.named(*names):
+            if path not in self._read:
+                self._read[path] = read_lockfile(path)
+            locks += self._read[path]
+            if not self._read[path]:
+                self.unreadable.add(_LOCK_TYPES[path.name])
+        return locks
 
 
 _PYTHON_LOCKS = ("uv.lock", "poetry.lock", "pdm.lock", "pylock.toml", "Pipfile.lock", "requirements")
+NPM_LOCKS = ("npm-shrinkwrap.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock")
 _LOCK_TYPES = {
-    **dict.fromkeys(("npm-shrinkwrap.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock"), "npm"),
+    **dict.fromkeys(NPM_LOCKS, "npm"),
     "Cargo.lock": "cargo", "composer.lock": "composer", "Gemfile.lock": "gem", "go.mod": "golang",
     "pubspec.lock": "pub", "Podfile.lock": "cocoapods", "mix.lock": "hex", "rebar.lock": "hex",
     "Package.resolved": "swift", "conan.lock": "conan", "gradle.lockfile": "maven",
@@ -291,12 +334,19 @@ class PackageSources:
                 self._state(package.key, package.version, package.origins, own=package.local)
         self._read_python_locks()
         self._read_own_packages()
+        #: Version of a NuGet package -> the feed it was found in; how many each feed had; what none has.
+        self._nuget_feed_of: dict[str, str] = {}
+        self._nuget_hits: Counter[str] = Counter()
+        self._nuget_nowhere: set[tuple[str, str]] = set()
         self._npm = cache(self._npm_registries)
         self._nuget = cache(self._nuget_sources)
         self._python = cache(self._python_indexes)
         self._maven = cache(self._maven_repositories)
         self._maven_later = cache(self._private_maven_repository_after_central)
         self._gradle = cache(self._gradle_repositories)
+        self._asks_central = cache(self._central_is_asked)
+        #: ``group:artifact`` and ``group:artifact:version`` of what POMs from Maven Central name.
+        self._in_public_poms: set[str] = set()
         self._go = cache(_go_settings)
 
     def withheld(
@@ -332,7 +382,7 @@ class PackageSources:
             for registry in self._npm(directories).get(namespace.lower(), []):
                 if not self._is_public(purl_type, registry, mirrors=False):
                     return self._describe(registry)
-        if key in self._files.own_formats:
+        if key in self._files.own_formats or key in self._files.own_gems:
             return OWN
         own = self._own.get(key, set())
         if version in own and version is not None:
@@ -344,10 +394,28 @@ class PackageSources:
         if not origins:
             if own and (None in own or version is None):
                 return OWN
+            if purl_type == "maven" and self._asks_central() and (
+                is_known_java_package(namespace, name, version) or self._is_named_in_public(namespace, name, version)
+            ):
+                return None
             if not stated and (purl_type in self._files.unreadable or self._files.truncated):
                 return UNREADABLE
+            if (beside := self._beside.get(key)) and (version is None or None in beside or version in beside):
+                return OWN
             origins = self._configured(purl_type, namespace, name, directories)
         return next((self._describe(o) for o in origins if not self._is_public(purl_type, o)), None)
+
+    def named_in_public(self, group: str, name: str, version: str | None) -> None:
+        """Note a Java package that a POM on Maven Central names, for all to read."""
+        self._in_public_poms.add(f"{group}:{name}")
+        if version:
+            self._in_public_poms.add(f"{group}:{name}:{_version(version)}")
+
+    def _is_named_in_public(self, group: str | None, name: str, version: str | None) -> bool:
+        """The version can be the project's own choice, so it has to be a plain one or one that such a POM names."""
+        if f"{group}:{name}:{version}" in self._in_public_poms:
+            return True
+        return f"{group}:{name}" in self._in_public_poms and (not version or _PLAIN_VERSION.fullmatch(version) is not None)
 
     def withheld_component(self, component: Component) -> str | None:
         """:meth:`withheld` for a component of an SBOM."""
@@ -366,6 +434,15 @@ class PackageSources:
         origins = self._stated.get(package_key(purl_type, namespace, name), {}).get(_version(version), [])
         return next((o[4:] for o in origins if o.startswith("git+")), None)
 
+    def is_stated(self, purl_type: str, namespace: str | None, name: str, version: str | None) -> bool:
+        """Whether a lockfile says where the package came from."""
+        return bool(self._stated.get(package_key(purl_type, namespace, name), {}).get(_version(version)))
+
+    @staticmethod
+    def is_registry(source: str) -> bool:
+        """Whether what :meth:`withheld` gives is the host of a registry, not a reason of another kind."""
+        return re.fullmatch(r"[\w-]+(?:\.[\w-]+)+(?::\d+)?", source) is not None
+
     def is_listed(self, purl_type: str, namespace: str | None, name: str) -> bool:
         full = (f"{namespace}/{name}" if namespace else name).lower()
         names = {full, f"{namespace}:{name}".lower()} if purl_type == "maven" else {full}
@@ -383,6 +460,8 @@ class PackageSources:
             return False
         if purl_type == "hex":  # names, not URLs: "hexpm:acme" is an organisation's private repository
             return origin in _PUBLIC["hex"]
+        if variable := _unset(origin):
+            return mirrors and variable.lower() in self._mirrors
         address = "".join(_host_path(origin.removeprefix("git+"))) + "/"
         if purl_type in ("docker", "helm"):  # nobody is asked
             return True
@@ -396,6 +475,8 @@ class PackageSources:
         """The host alone: a registry's URL can hold a token."""
         if origin == PRIVATE_SETTING or origin.startswith("hexpm:"):
             return "".join(c for c in origin if c.isprintable())[:120]
+        if variable := _unset(origin):
+            return variable
         host = "" if origin == ELSEWHERE else _host_path(origin.removeprefix("git+"))[0]
         return host if re.fullmatch(r"[a-z0-9.:_-]{1,253}", host) else NOT_A_REGISTRY
 
@@ -407,10 +488,17 @@ class PackageSources:
             registries = self._npm(directories)
             return registries.get((namespace or "").lower()) or registries.get("", [])
         if purl_type == "nuget":
-            sources, mapping = self._nuget(directories)
-            chosen = _mapped(name, mapping)
-            found = [sources.get(k, k) for k in chosen] if chosen else list(sources.values())
-            return [f for f in found if not f.startswith(_FOLDER) or _in_folder(Path(f.removeprefix(_FOLDER)), name)]
+            every: list[str] = []
+            exact, chains = self._nuget(self._nuget_folders(name, directories))
+            for sources, mapping in chains:
+                chosen = _mapped(name, mapping)
+                found = [sources.get(k, k) for k in chosen] if chosen else list(sources.values())
+                found = [f for f in found if not f.startswith(_FOLDER) or _in_folder(Path(f.removeprefix(_FOLDER)), name)]
+                # What a project gets that can reach public feeds only is public, whatever others can reach.
+                if exact and all(self._is_public("nuget", f) for f in found):
+                    return found
+                every += found
+            return every
         if purl_type == "pypi":
             return self._python(directories)
         if purl_type == "maven":
@@ -485,6 +573,39 @@ class PackageSources:
 
     # -------------------------------------------------------------- lockfiles and own packages
 
+    @cached_property
+    def _beside(self) -> dict[str, set[str | None]]:
+        """The packages elsewhere in the same Git repository, by key, with their versions.
+
+        Someone who scans one folder of it may not have published the others.
+        """
+        found: dict[str, set[str | None]] = {}
+        manifests: dict[Path, dict[str, Any]] = {}
+        pnpm: list[Path] = []
+        above = _above(self._files.root)
+        count = 0
+        for directory, names, files in os.walk(above[-1]) if above else ():
+            folder = Path(directory)
+            names[:] = [] if folder == self._files.root else sorted(n for n in names if n not in _SKIP_DIRS and not _FIXTURES.fullmatch(n))
+            for path in (folder / name for name in files if _NAMES_A_PACKAGE.fullmatch(name)):
+                count += 1
+                if count > MAX_FILES:
+                    self._files.truncated = True
+                    return found
+                if path.name == "pnpm-workspace.yaml":
+                    pnpm.append(path)
+                elif path.name == "package.json":
+                    manifests[folder] = _dict(_json(path))
+                else:
+                    for key, version in _packages_of(path):
+                        found.setdefault(key, set()).add(_version(version))
+        members = _workspace_members(manifests, pnpm)
+        for folder, data in manifests.items():
+            if isinstance(data.get("name"), str) and (data.get("version") or data.get("private") is True or folder in members):
+                namespace, _, name = data["name"].rpartition("/")
+                found.setdefault(package_key("npm", namespace, name), set()).add(_version(_str(data.get("version"))))
+        return found
+
     def _state(self, key: str, version: str | None, origins: Iterable[str], *, own: bool = False) -> None:
         if own:
             self._own.setdefault(key, set()).add(_version(version))
@@ -539,6 +660,13 @@ class PackageSources:
                     index = _str(indexes.get(entry.get("index")))
                     if index or not entry.get("workspace"):
                         state(name, None, [index or ELSEWHERE])
+                    else:  # in the same workspace, which may be above the folder
+                        state(name, None, [], own=True)
+            project = _dict(_toml(path).get("project"))
+            for needs in (project.get("dependencies"), *_dict(project.get("optional-dependencies")).values()):
+                for need in needs if isinstance(needs, list) else ():
+                    if m := re.match(r"\s*([A-Za-z0-9][\w.-]*)\s*(?:\[[^\]]*\])?\s*@\s*\S+", str(need)):
+                        state(m.group(1), None, [ELSEWHERE])
         for path in _with_included(self._files.named("requirements"), self._files.root):
             for line in (_read_text(path, MAX_MANIFEST_BYTES) or "").splitlines():
                 if m := re.match(r"^\s*([A-Za-z0-9][\w.-]*)\s*(?:\[[^\]]*\])?\s*@\s*\S+", line):
@@ -642,15 +770,35 @@ class PackageSources:
                 add(str(scope), url)
         return settings
 
-    def _nuget_sources(self, directories: frozenset[Path]) -> tuple[dict[str, str], dict[str, list[str]]]:
-        """Source name -> URL, and package pattern -> source names, from every ``NuGet.config`` that applies."""
+    def _nuget_folders(self, name: str, directories: frozenset[Path]) -> frozenset[Path]:
+        """The folders of the projects that use the package, where that is known."""
+        users = self._files.nuget_users.get(name.lower())
+        return frozenset(tuple(users)) if users and directories == {self._files.root} else directories
+
+    def _nuget_sources(
+        self, directories: frozenset[Path]
+    ) -> tuple[bool, list[tuple[dict[str, str], dict[str, list[str]]]]]:
+        """Source name -> URL, and package pattern -> source names, for each set of ``NuGet.config`` files that applies.
+
+        A project has those in its own folder and above it. For a folder that is
+        not a project's, those of everything below it apply too, and the first
+        value is ``False``.
+        """
+        configs = self._files.governing("nuget", directories, "nuget.config")
+        projects = {p.parent for p in self._files.named("dotnet project", "packages.lock.json")}
+        exact = directories <= projects
+        folders = directories if exact else {*directories, *(p.parent for p in configs)}
+        chains = {tuple(c for c in configs if folder.is_relative_to(c.parent)) for folder in folders}
+        return exact, [self._nuget_chain(c) for c in sorted(chains)]
+
+    def _nuget_chain(self, configs: tuple[Path, ...]) -> tuple[dict[str, str], dict[str, list[str]]]:
         home = _home()
         paths = [home / ".nuget" / "NuGet" / "NuGet.Config", home / ".config" / "NuGet" / "NuGet.Config"]
         if os.environ.get("APPDATA"):
             paths.append(Path(os.environ["APPDATA"], "NuGet", "NuGet.Config"))
         sources: dict[str, str] = {}
         mapping: dict[str, list[str]] = {}
-        for path in [*paths, *self._files.governing("nuget", directories, "nuget.config")]:
+        for path in [*paths, *sorted(configs, key=lambda p: len(p.parts))]:
             config = _xml(path)
             for section in config.iterfind("{*}packageSources/*") if config is not None else ():
                 tag, value = _local(section), section.get("value") or ""
@@ -669,13 +817,27 @@ class PackageSources:
                         mapping.setdefault(package.get("pattern").lower(), []).append((source.get("key") or "").lower())
         return sources, mapping
 
-    def nuget_feeds(self, name: str, purl: str | None) -> list[str]:
-        """The public feeds besides nuget.org that a package may come from."""
-        sources, mapping = self._nuget(self._files.directories_of(purl))
-        chosen = _mapped(name, mapping) or list(sources)
-        found = dict.fromkeys(sources[s] for s in chosen if s in sources)
-        return [u for u in found if u.startswith("https://") and self._is_public("nuget", u, mirrors=False)
-                and not _host_path(u)[0].endswith("nuget.org")]  # fmt: skip
+    def nuget_found(self, name: str, version: str, feed: str | None) -> None:
+        """Note which feed had a package, or that none did."""
+        if feed is None:
+            self._nuget_nowhere.add((name.lower(), version.lower()))
+        else:
+            self._nuget_feed_of[version.lower()] = feed
+            self._nuget_hits[feed] += 1
+
+    def nuget_feeds(self, name: str, purl: str | None, version: str | None = None) -> list[str]:
+        """The public feeds besides nuget.org that a package may come from, the likeliest first."""
+        found: dict[str, None] = {}
+        for sources, mapping in self._nuget(self._nuget_folders(name, self._files.directories_of(purl)))[1]:
+            found |= dict.fromkeys(sources[s] for s in _mapped(name, mapping) or list(sources) if s in sources)
+        version = version or ((purl or "").partition("@")[2].partition("?")[0])
+        if (name.lower(), version.lower()) in self._nuget_nowhere:
+            return []
+        same, line = self._nuget_feed_of.get(version.lower()), f"/dotnet{version.partition('.')[0]}"
+        # What has the same version was built together and is in the same feed.
+        return sorted((u for u in found if u.startswith("https://") and self._is_public("nuget", u, mirrors=False)
+                       and not _host_path(u)[0].endswith("nuget.org")),
+                      key=lambda u: (u != same, -self._nuget_hits[u], f"{line}/" not in u, line not in u, "public/nuget" not in u))  # fmt: skip
 
     def _maven_repositories(self, *, after_central: bool | None = False) -> list[str]:
         """The repositories Maven asks before Maven Central, those it asks after it, or both (``None``).
@@ -684,7 +846,7 @@ class PackageSources:
         """
         home = _home()
         found: list[str] = []
-        for path in [home / ".m2" / "settings.xml", *self._built_poms()]:
+        for path in [home / ".m2" / "settings.xml", *self._built_poms]:
             document = _xml(path)
             for tag in ("{*}repositories/{*}repository", "{*}mirrors/{*}mirror") if document is not None else ():
                 for node in document.iterfind(f".//{tag}"):
@@ -692,12 +854,16 @@ class PackageSources:
                         continue
                     # Where a project publishes to is not where it installs from.
                     if _local(node.getparent().getparent()) != "distributionManagement" and (url := _child(node, "url")):  # noqa: E501
+                        url = _filled_url(url, node, path)
+                        if _NOWHERE.search(url):
+                            continue
                         earlier = [_child(n, "url") or "" for n in node.itersiblings(preceding=True)]
                         after = tag.endswith("repository") and any(e.startswith(_CENTRAL) for e in earlier)
                         if after_central is None or after == after_central:
                             found.append(url)
         return found
 
+    @cached_property
     def _built_poms(self) -> list[Path]:
         """The project's POMs, without those of whole projects its tests have as examples: no build of it reads them."""
         poms = self._files.named("pom.xml")
@@ -730,10 +896,12 @@ class PackageSources:
         if self._files.named("project.clj", "deps.edn"):  # asked without being named
             others.append(CLOJARS)
         found = [u for u in (*self._maven_repositories(after_central=None), *gradle, *others) if u.startswith("https://")]
+        return [u for u in dict.fromkeys(found) if self.is_another_public_repository(u)]
+
+    def is_another_public_repository(self, url: str) -> bool:
+        """Whether a repository is a public one that would not be asked anyway."""
         asked = (*_CENTRAL, "https://dl.google.com/", "https://maven.google.com")
-        return [
-            u for u in dict.fromkeys(found) if self._is_public("maven", u, mirrors=False) and not u.startswith(asked)
-        ]
+        return url.startswith("https://") and self._is_public("maven", url, mirrors=False) and not url.startswith(asked)
 
     def _jvm_repositories(self) -> list[str]:
         """The other repositories sbt, Mill and Clojure builds name. All of them ask Maven Central first."""
@@ -743,6 +911,35 @@ class PackageSources:
 
     def _private_maven_repository_after_central(self) -> bool:
         return any(not self._is_public("maven", u) for u in self._maven_repositories(after_central=True))
+
+    def _central_is_asked(self) -> bool:
+        """Whether a build of this project asks Maven Central, besides whatever other repositories it has.
+
+        It does not when a mirror or a company's own repository takes that one's place.
+        """
+        for path in [_home() / ".m2" / "settings.xml", *self._built_poms]:
+            document = _xml(path)
+            if document is None:
+                continue
+            for mirror in document.iterfind(".//{*}mirrors/{*}mirror"):
+                of = {part.strip() for part in (_child(mirror, "mirrorOf") or "").split(",")}
+                if of & {"*", "external:*", "external:http:*", "central"} and not self._is_public(
+                    "maven", _filled_url(_child(mirror, "url") or ELSEWHERE, mirror, path)
+                ):
+                    return False
+            for node in document.iterfind(".//{*}repositories/{*}repository"):
+                url = _filled_url(_child(node, "url") or ELSEWHERE, node, path)
+                if _child(node, "id") == "central" and not self._is_public("maven", url):
+                    return False
+        if not self._gradle():
+            return True
+        user = [_home() / ".gradle" / n for n in ("init.gradle", "init.gradle.kts")]
+        if any(_read_text(p, MAX_MANIFEST_BYTES) and gradle_repositories(_read_text(p, MAX_MANIFEST_BYTES) or "") for p in user):
+            return False
+        scripts = self._files.named("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
+        if not scripts or self._files.named("pom.xml", *JVM_BUILDS):
+            return True
+        return any(re.search(r"\bmavenCentral\s*[({]", without_comments(_read_text(p, MAX_MANIFEST_BYTES) or "")) for p in scripts)
 
     def _gradle_repositories(self) -> list[GradleRepository]:
         """The other repositories Gradle takes packages from, in the project and the user's own settings."""
@@ -859,6 +1056,53 @@ def _above(root: Path) -> list[Path]:
     return []
 
 
+#: Files that name the package their folder is.
+_NAMES_A_PACKAGE = re.compile(
+    r"package\.json|pnpm-workspace\.yaml|pyproject\.toml|setup\.(?:py|cfg)|composer\.json|pubspec\.yaml|pom\.xml|Cargo\.toml|go\.mod|mix\.exs|.+\.gemspec|"
+    r".+\.(?:cs|fs|vb)proj"
+)
+#: Folders of made-up packages, which can have the names of public ones.
+_FIXTURES = re.compile(r"(?i)_*(?:test[-_]?)?(?:fixtures?|snapshots?|mocks?)_*|test[-_]?data")
+
+
+def _packages_of(path: Path) -> Iterator[tuple[str, str | None]]:
+    """Key and version of the package whose manifest ``path`` is. npm's are told apart by their workspace too, so not here."""
+    name = path.name
+    if name == "pyproject.toml":
+        data = _toml(path)
+        for table in (_dict(data.get("project")), _dict(_dict(data.get("tool")).get("poetry"))):
+            if isinstance(table.get("name"), str):
+                yield package_key("pypi", None, canonical_name(table["name"])), _str(table.get("version"))
+    elif name in ("setup.py", "setup.cfg"):
+        if m := re.search(r"^\s*name\s*=\s*[\"']?([A-Za-z0-9][\w.-]*)[\"']?\s*,?\s*$", _read_text(path, MAX_MANIFEST_BYTES) or "", re.M):
+            yield package_key("pypi", None, canonical_name(m[1])), None
+    elif name == "composer.json":
+        namespace, _, short = str(_dict(_json(path)).get("name") or "").rpartition("/")
+        if short:
+            yield package_key("composer", namespace, short), None
+    elif name == "pubspec.yaml":
+        data = _dict(_yaml(path))
+        if isinstance(data.get("name"), str):
+            yield package_key("pub", None, data["name"]), _str(data.get("version"))
+    elif name == "Cargo.toml":
+        if isinstance(crate := _dict(_toml(path).get("package")).get("name"), str):
+            yield package_key("cargo", None, crate), None
+    elif name == "go.mod":
+        if m := re.search(r"^module\s+\"?([^\s\"]+)", _read_text(path, MAX_MANIFEST_BYTES) or "", re.M):
+            namespace, _, short = m[1].rpartition("/")
+            yield package_key("golang", namespace, short), None
+    elif name == "mix.exs":
+        if m := re.search(r"\bapp:\s*:(\w+)", _read_text(path, MAX_MANIFEST_BYTES) or ""):
+            yield package_key("hex", None, m[1]), None
+    elif name == "pom.xml":
+        if (pom := _xml(path)) is not None:
+            group, artifact = _child(pom, "groupId") or _child(pom.find("{*}parent"), "groupId"), _child(pom, "artifactId")
+            if group and artifact:
+                yield package_key("maven", group, artifact), None
+    else:
+        yield package_key("gem" if name.endswith(".gemspec") else "nuget", None, path.stem), None
+
+
 def _with_included(paths: list[Path], root: Path) -> list[Path]:
     """Requirements files and those they include with ``-r`` or ``-c``, inside the project only."""
     found = dict.fromkeys(paths)
@@ -961,6 +1205,12 @@ def _version(value: str | None) -> str | None:
     return value.lstrip("vV") if value else None
 
 
+def _unset(url: str) -> str | None:
+    """The variable of ``${env.MAVEN_MIRROR}/releases`` when nothing here says what it is, so that it can be named as a mirror."""
+    m = re.match(r"\$\{(?:env\.)?([\w.-]{1,120})\}", url)
+    return m[1] if m else None
+
+
 def _host_path(url: str) -> tuple[str, str]:
     """Lower-case host and path of a registry, without the scheme or credentials. A port of its own is kept."""
     url = unquote(url.strip())
@@ -990,6 +1240,63 @@ def _xml(path: Path) -> Any:
         return etree.fromstring(text.encode(), parser)
     except (etree.XMLSyntaxError, ValueError):
         return None
+
+
+@cache
+def _known_java_packages() -> frozenset[str]:
+    """Names of Java packages that are on Maven Central or in Google's repository.
+
+    ``scripts/public_maven_names.py`` writes the list. It has only names a public repository lists.
+    """
+    data = resources.files("sbombox_core").joinpath("data/maven-public.txt.gz").read_bytes()
+    lines = (line.split(" ") for line in gzip.decompress(data).decode().splitlines())
+    return frozenset(f"{group}:{name}" for group, *names in lines for name in names)
+
+
+#: A version as publishers write them. ``1.2.3-acme`` can say who patched a package, so it is not sent.
+_PLAIN_VERSION = re.compile(
+    r"(?i)[vr]?\d+(?:[.+_-]?\d+)*(?:(?:[.+_-]|(?<=\d))(?:final|release|ga|jre|jdk|java|android|alpha|beta|rc|cr|m|sp|b|build|ea|preview|pre|"
+    r"dev|incubating|redhat|public|empty-to-avoid-conflict-with-guava|scala|spark|hadoop|kotlin|ksp|jakarta|jakartaee|native|mt|stable|"
+    r"hotfix|patch|update|milestone|lts|legacy|rev|security|ce|osgi|eap|snapshot|[a-z])(?![a-z])(?:[.+_-]?\d+)*)*"
+)
+
+
+def is_known_java_package(group: str | None, name: str, version: str | None) -> bool:
+    """Whether everyone knows of the package, so that asking Maven Central about it gives nothing away."""
+    return f"{group}:{name}" in _known_java_packages() and (not version or _PLAIN_VERSION.fullmatch(version) is not None)
+
+
+#: Hosts that exist for examples only (RFC 2606): nothing can be installed from there.
+_NOWHERE = re.compile(r"(?i)^\w+://(?:[\w.-]+\.)?(?:example\.(?:com|net|org)|example|invalid)(?=[:/]|$)")
+
+
+def _filled_url(url: str, node: Any, path: Path) -> str:
+    """``url`` with the properties of its profile, its POM and the POMs above that one filled in."""
+    for _ in range(5):
+        if "${" not in url:
+            break
+        given = {name: _property(name, node, path) for name in set(re.findall(r"\$\{([^${}]+)\}", url))}
+        url = substitute(r"\$\{([^${}]+)\}", lambda m, given=given: m[0] if given[m[1]] is None else given[m[1]], url)  # type: ignore[misc]
+    return url
+
+
+def _property(name: str, node: Any, path: Path) -> str | None:
+    if name.startswith("env."):
+        return os.environ.get(name[4:])
+    for _ in range(8):
+        while node is not None:
+            for item in node.iterfind(f"{{*}}properties/{{*}}{name}") if re.fullmatch(r"[\w.-]+", name) else ():
+                return (item.text or "").strip()
+            root, node = node, node.getparent()
+        parent = root.find("{*}parent")
+        if parent is None:
+            return None
+        relative = _child(parent, "relativePath") or "../pom.xml"
+        path = path.parent / relative
+        path = path / "pom.xml" if path.is_dir() else path
+        if (node := _xml(path) if path.is_file() else None) is None:
+            return None
+    return None
 
 
 def _local(node: Any) -> str:

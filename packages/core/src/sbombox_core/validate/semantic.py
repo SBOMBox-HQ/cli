@@ -211,7 +211,11 @@ def _check_inventory(sbom: Sbom, reporter: _Reporter) -> None:
     entries: list[tuple[str, Component]] = []
     if sbom.metadata.component is not None:
         entries.append(("metadata.component", sbom.metadata.component))
-    entries.extend((f"components[{index}]", component) for index, component in enumerate(sbom.components))
+    waiting = [(f"components[{index}]", component) for index, component in enumerate(sbom.components)]
+    while waiting:
+        path, component = waiting.pop(0)
+        entries.append((path, component))
+        waiting += [(f"{path}.components[{index}]", c) for index, c in enumerate(component.components or [])]
 
     if not entries:
         reporter.warning("The SBOM contains no components", path="components")

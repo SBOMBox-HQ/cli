@@ -609,6 +609,18 @@ def test_duplicate_purls_are_merged_and_the_graph_follows(tmp_path: Path) -> Non
     assert _graph(sbom) == {"root-ref": ["a"], "a": []}
 
 
+def test_a_package_names_every_file_it_was_found_in(tmp_path: Path) -> None:
+    def found(ref: str, path: str) -> dict:
+        purl = "pkg:github/actions/checkout@v4"
+        return _lib("actions/checkout", "v4", purl, ref) | {"properties": [{"name": "syft:location:0:path", "value": path}]}
+
+    sbom = _sbom(str(tmp_path), [found("a", "/.github/workflows/ci.yml"), found("b", "/action.yml")])
+    complete_sbom(sbom, tmp_path, ["github"])
+    (component,) = sbom.components
+    assert component.scope is None
+    assert [v for k, v in sorted(component.properties.items()) if k.startswith("syft:location")] == ["/.github/workflows/ci.yml", "/action.yml"]
+
+
 def test_lockfile_never_fills_a_different_version(tmp_path: Path) -> None:
     root = _cargo_project(tmp_path)
     sbom = _sbom(str(tmp_path), [_lib("serde", "1.0.999", "pkg:cargo/serde@1.0.999")])
@@ -1017,7 +1029,7 @@ def test_unrecognised_project_without_packages_fails_clearly(tmp_path: Path, mon
         patch(
             "sbombox_core.generate._resolve_command", side_effect=lambda c, *_: "/usr/bin/syft" if c == "syft" else None
         ),
-        pytest.raises(RuntimeError, match="No packages found"),
+        pytest.raises(RuntimeError, match=r"Cannot tell what .* syft found no packages.*no_dependencies: true"),
     ):
         generate_with_report(tmp_path, "auto")
 

@@ -200,17 +200,73 @@ class TestApiClientAuthentication:
         assert client._auth.token == "fresh-access"
         client.close()
 
-    def test_project_slug_resolution(self) -> None:
-        from sbombox_cli.api_client import ApiClient, ApiError
+    @staticmethod
+    def _client(answers):
+        """A client whose requests are answered by *answers*, a function of path and parameters."""
+        from sbombox_cli.api_client import ApiClient
 
         client = ApiClient.__new__(ApiClient)
-        client.list_projects = lambda limit=100: [
-            {"id": "1", "slug": "api", "organization": "acme"},
-            {"id": "2", "slug": "api", "organization": "other"},
-        ]
+        client._request = lambda method, path, params=None, **_: answers(path, params or {})
+        return client
+
+    def test_a_project_is_found_by_name_without_listing_anything(self) -> None:
+        from sbombox_cli.api_client import ApiError
+
+        def answers(path, params):
+            assert path == "/v1/projects/lookup/", "a CI token may not list organizations"
+            return {"results": [{"id": "1"}] if params["project"] == "acme/api" else [{"id": "1"}, {"id": "2"}]}
+
+        client = self._client(answers)
         assert client.resolve_project("acme/api") == "1"
         with pytest.raises(ApiError, match="ambiguous"):
             client.resolve_project("api")
+
+    def test_a_signed_out_command_says_how_to_sign_in(self) -> None:
+        from sbombox_cli.api_client import ApiClient, ApiError
+        from sbombox_cli.config import CliConfig
+
+        client = ApiClient(CliConfig(api_url="https://api.example"))
+        client._client = httpx.Client(base_url="https://api.example", transport=httpx.MockTransport(
+            lambda request: httpx.Response(401, json={"detail": "Authentication credentials were not provided."})))
+        with pytest.raises(ApiError, match="sbombox login") as raised:
+            client.list_projects()
+        assert raised.value.exit_code == 5
+
+    def test_every_page_of_projects_is_read(self) -> None:
+        """An organization can have more than one page; an older server has no lookup."""
+        from sbombox_cli.api_client import ApiError
+
+        def answers(path, params):
+            if path == "/v1/orgs/":
+                return {"results": [{"slug": "acme"}, {"slug": "other"}], "next": None}
+            if path == "/v1/projects/lookup/":
+                raise ApiError("API error 404: Not found")
+            org = path.split("/")[3]
+            page = int(params.get("cursor", 0))
+            return {
+                "results": [{"id": f"{org}-{page}-{n}", "slug": f"p{page * 100 + n}", "organization": org} for n in range(100)],
+                "next": f"http://proxy.internal{path}?cursor={page + 1}" if page < 2 else None,
+            }
+
+        client = self._client(answers)
+        assert len(client.list_projects()) == 600
+        assert client.resolve_project("other/p250") == "other-2-50"
+
+    def test_trust_rules_are_asked_for_by_id(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """`ci show -p acme/api` sent the name in the address, where only an id works."""
+        from sbombox_cli.api_client import ApiClient
+
+        asked: list[str] = []
+        monkeypatch.setenv("SBOMBOX_TOKEN", "sbx_test")
+        monkeypatch.setattr(ApiClient, "_request", lambda self, method, path, **_: (
+            asked.append(f"{method} {path}"),
+            {"results": [{"id": "the-id"}]} if "lookup" in path else {"trust_rules": {"identities": []}},
+        )[1])
+        for command in (["show"], ["trust", "--repo", "acme/api", "--provider", "github"]):
+            asked.clear()
+            result = CliRunner().invoke(app, ["ci", *command, "--project", "acme/api"])
+            assert result.exit_code == 0, result.output
+            assert asked[1] == "GET /v1/projects/the-id/trust-rules/"
 
     def test_logout_revokes_access_and_refresh_tokens(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from sbombox_cli.config import CliConfig

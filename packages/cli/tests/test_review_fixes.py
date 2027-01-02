@@ -220,17 +220,19 @@ def test_generate_reports_what_completion_added(monkeypatch: pytest.MonkeyPatch,
     sbom = load(json.dumps({"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": []}))
     details = CompletionDetails(packages=4, with_hash=4, with_license=3, with_supplier=2, from_registry=2,
                                 root="demo 0.1.0 (from Cargo.toml)", registry_error="registry unreachable: timed out",
-                                throttled=["api.github.com"])
+                                throttled=["api.github.com"], other_sdks=["Aspire.AppHost.Sdk"])
     monkeypatch.setattr(
         "sbombox_core.generate.generate_with_report",
-        lambda root, eco, fmt, **_: GenerationResult(sbom=sbom, generator="syft", ecosystems=eco, completion=details),
+        lambda root, eco, fmt, **_: GenerationResult(sbom=sbom, generator="syft", ecosystems=eco, completion=details, lockfiles_above=["../Cargo.lock"]),
     )
     result = CliRunner().invoke(app, ["generate"])
     assert result.exit_code == 0, result.output
     output = " ".join(result.output.split())
+    assert "Not used: ../Cargo.lock, which is above this folder." in output
     assert "Root component: demo 0.1.0 (from Cargo.toml)." in output
     assert "Packages: 4, with licence 3, supplier 2, SHA-256 or stronger 4; 2 completed from registries." in output
     assert "Registry lookups stopped" in output and "api.github.com" in output
+    assert "Packages may be missing: .NET projects are built with Aspire.AppHost.Sdk" in output
 
 
 def test_generate_reports_the_cache_and_rate_limits(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -244,14 +246,17 @@ def test_generate_reports_the_cache_and_rate_limits(monkeypatch: pytest.MonkeyPa
     result = GenerationResult(
         sbom=sbom, generator="t", ecosystems=["pypi", "npm"],
         python=PythonDetails(from_cache=2, slowed=["pypi.org"], mismatched=["billing 1.0.0"]),
-        completion=CompletionDetails(from_cache=3, slowed=["registry.npmjs.org"], throttled=["hex.pm"]),
+        completion=CompletionDetails(
+            from_cache=3, slowed=["registry.npmjs.org"], throttled=["hex.pm"], copied=["repo1.maven.org"]
+        ),
     )
     monkeypatch.setattr("sbombox_core.generate.generate_with_report", lambda *_, **__: result)
     output = " ".join(CliRunner().invoke(app, ["generate"]).output.split())
     assert "Lookups answered from the local cache: 5." in output
     assert "Registry answers not used: they are for a different file" in output and "billing 1.0.0." in output
     assert "Rate-limited, answered after a wait: pypi.org, registry.npmjs.org" in output
-    assert "Rate-limited, some lookups skipped: hex.pm" in output
+    assert "Requests limited or blocked, some lookups skipped: hex.pm" in output
+    assert "Maven Central limited or blocked requests from this network, so Google's copy of it was asked" in output
 
 
 def test_generate_says_when_the_chosen_cache_folder_is_not_used(

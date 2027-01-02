@@ -19,7 +19,7 @@ from pathlib import Path
 from sbombox_core.generate.formats.languages import _text, _yaml
 from sbombox_core.generate.formats.listing import Listing
 from sbombox_core.generate.lockfiles import MAX_MANIFEST_BYTES, _dict, _json, _str
-from sbombox_core.generate.native import _TOOLS, _submodules, is_native
+from sbombox_core.generate.native import _TOOLS, _order, _submodules, is_native
 from sbombox_core.generate.python import _read_text
 from sbombox_core.generate.upstream import public_library
 from sbombox_core.model import Component
@@ -81,6 +81,7 @@ _HEADERS: dict[str, tuple[str, str]] = {
     "nlohmann/json.hpp": ("nlohmann-json", "NLOHMANN_JSON_VERSION_MAJOR NLOHMANN_JSON_VERSION_MINOR NLOHMANN_JSON_VERSION_PATCH"),
     "json.hpp": ("nlohmann-json", "NLOHMANN_JSON_VERSION_MAJOR NLOHMANN_JSON_VERSION_MINOR NLOHMANN_JSON_VERSION_PATCH"),
     "nlohmann/detail/abi_macros.hpp": ("nlohmann-json", "NLOHMANN_JSON_VERSION_MAJOR NLOHMANN_JSON_VERSION_MINOR NLOHMANN_JSON_VERSION_PATCH"),
+    "json.h": ("nlohmann-json", "NLOHMANN_JSON_VERSION_MAJOR NLOHMANN_JSON_VERSION_MINOR NLOHMANN_JSON_VERSION_PATCH"),
     "rapidjson/rapidjson.h": ("rapidjson", "RAPIDJSON_MAJOR_VERSION RAPIDJSON_MINOR_VERSION RAPIDJSON_PATCH_VERSION"),
     "json/version.h": ("jsoncpp", r'define JSONCPP_VERSION_STRING "([\d.]+)"'),
     "simdjson.h": ("simdjson", r'define SIMDJSON_VERSION "([\d.]+)"'),
@@ -124,6 +125,8 @@ _HEADERS: dict[str, tuple[str, str]] = {
     "absl/base/config.h": ("abseil", "ABSL_LTS_RELEASE_VERSION ABSL_LTS_RELEASE_PATCH_LEVEL"),
     "mimalloc.h": ("mimalloc", r"define MI_MALLOC_VERSION (\d)(\d)(\d)\b"),
     "tbb/version.h": ("onetbb", "TBB_VERSION_MAJOR TBB_VERSION_MINOR TBB_VERSION_PATCH"),
+    "loguru.hpp": ("loguru", "LOGURU_VERSION_MAJOR LOGURU_VERSION_MINOR LOGURU_VERSION_PATCH"),
+    "SimpleIni.h": ("simpleini", r"<th>Version\s*<td>(\d+\.\d+)"),
     "cxxopts.hpp": ("cxxopts", "CXXOPTS__VERSION_MAJOR CXXOPTS__VERSION_MINOR CXXOPTS__VERSION_PATCH"),
     "CLI/Version.hpp": ("cli11", r'define CLI11_VERSION "([\d.]+)"'),
     # Images, sound, fonts, graphics
@@ -185,20 +188,28 @@ _CONTROL = "README.chromium moz.yaml METADATA README.md package.json library.pro
 _FOREIGN = re.compile(r"(?i)third[_-]?party|3rd[_-]?party?|vendor(?:ed|s)?")
 _LINE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+", re.M)
 
+#: Folders in one of :data:`_FOREIGN` that are for all of the libraries in it.
+_OF_ALL = re.compile(
+    r"(?i)include|inc|src|sources?|libs?|cmake|patch(?:es)?|build|tools|scripts|bin|headers?|share|common|config|licen[sc]es?|forked|"
+    r"win(?:32|64|dows)?|linux|darwin|mac(?:os)?|android|ios|x86(?:_64)?|x64|amd64|unittest|intel|nvidia|amd|apple|qualcomm|google|microsoft|arm(?:64|v\d\w*)?|aarch64|java|js|javascript|css|fonts|python|rust|go"
+)
+LABEL = "Copied C and C++ libraries"
 _FOREIGN_NATIVE = re.compile(r"(?i)deps|extern(?:al|als)?|contrib|dependencies")
 #: Folders at the top that hold the project's own libraries and those of others, each of these with its licence.
 _LIBRARIES = re.compile(r"(?i)libs?|libraries|middlewares?")
+_SOURCES = re.compile(r"(?i)src|sources?|code")
 _NUMBER = r"v?(\d+\.\d+(?:\.\d+)*(?:[a-z]|-?(?:rc|beta|alpha)\.?\d*)?)"
 
 
 def vendored(root: Path) -> Listing | None:
     """The libraries copied into the project at ``root``."""
-    found = Listing("Copied C and C++ libraries", root)
+    found = Listing(LABEL, root)
     itself = _names_of(root)
     submodules = {s.path for s in _submodules(root)}
     native = is_native(root)
     noted: list[tuple[Path, str]] = []
     foreign: list[Path] = []
+    whole: set[Path] = set()  # those with a licence of their own, which is that of all in them
     read = 0
     for directory, folders, names in os.walk(root):
         here = Path(directory)
@@ -208,9 +219,12 @@ def vendored(root: Path) -> Listing | None:
         ) if len(below.parts) < _MAX_DEPTH else []  # fmt: skip
         if below.parts and (
             _FOREIGN.fullmatch(here.name)
-            or native and (_FOREIGN_NATIVE.fullmatch(here.name) or _LIBRARIES.fullmatch(below.parts[0]) and len(below.parts) <= 3)
-        ) and not any(f in here.parents or f == here for f in foreign):  # fmt: skip
-            foreign += [here / f for f in folders if _is_c_library(here / f)]
+            or native and (_FOREIGN_NATIVE.fullmatch(here.name) or _LIBRARIES.fullmatch(below.parts[0]) and len(below.parts) <= 3
+                       or len(below.parts) == 2 and _SOURCES.fullmatch(below.parts[0]) and _LIBRARIES.fullmatch(here.name))
+        ) and not whole.intersection((here, *here.parents)):  # fmt: skip
+            stated = bool(_FOREIGN.fullmatch(here.name)) and "modules.txt" not in names
+            whole.update(here / f for f in folders if _is_c_library(here / f))
+            foreign += [here / f for f in folders if here / f in whole or stated and "." not in f and not _OF_ALL.fullmatch(f) and _has_c(here / f)]
         for name in sorted(names):
             control = name in _CONTROL and (name != "README.md" or bool(below.parts and _COPIES.fullmatch(below.parts[-1])))
             if not (control or name in _BY_NAME or _BANNERED.fullmatch(name)) or (here / name).is_symlink():
@@ -228,7 +242,7 @@ def vendored(root: Path) -> Listing | None:
             if (library := _library(here / name, below)) is None:
                 continue
             title, version, text = library
-            if _plain(title) in itself or not _is_copy(title, below):
+            if plain_name(title) in itself or not _is_copy(title, below):
                 continue
             read += 1
             component = found.package("generic", title, version, direct=True)
@@ -237,7 +251,7 @@ def vendored(root: Path) -> Listing | None:
                 _license(component, here, root, text)
             if read >= _MAX_READ:
                 break
-    places = {_plain(c.name): c for c in found.components}
+    places = {plain_name(c.name): c for c in found.components}
     seen = [str(c.properties.get("sbombox:component:source")) for c in found.components]
     noted.sort(key=lambda n: n[1] == "README.md")  # the least exact last
     for path, kind in noted[:3000]:
@@ -246,11 +260,11 @@ def vendored(root: Path) -> Listing | None:
             seen.append(path.relative_to(root).as_posix())
             if not component.licenses and kind not in ("README.md", "package.json"):
                 component.licenses = license_in(path.parent)
-    known = {_plain(c.name) for c in found.components}
+    known = {plain_name(c.name) for c in found.components}
     for folder in foreign[:500]:
         place = folder.relative_to(root).as_posix() + "/"
         name, version = _by_folder(folder)
-        if _plain(name) in known | itself or any(s.startswith(place) for s in seen) or name.lower() in _TOOLS:
+        if plain_name(name) in known | itself or any(s.startswith(place) for s in seen) or name.lower() in _TOOLS:
             continue
         if _own_version(folder, itself):
             continue
@@ -270,7 +284,7 @@ def vendored(root: Path) -> Listing | None:
     return found.finish() if found.components else None
 
 
-def _plain(name: str) -> str:
+def plain_name(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", name.lower().removeprefix("lib"))
 
 
@@ -281,17 +295,17 @@ def _names_of(root: Path) -> set[str]:
     names |= {m.removesuffix(".git") for m in re.findall(r"^\s*url\s*=\s*\S*?[/:]([\w.-]+?)/?\s*$", config, re.M)}
     names |= set(re.findall(r"^\s*project\s*\(\s*\"?([\w.-]+)", _read_text(root / "CMakeLists.txt", MAX_MANIFEST_BYTES) or "", re.I | re.M))
     names |= set(re.findall(r"\bAC_INIT\s*\(\s*\[?([\w.-]+)", _read_text(root / "configure.ac", MAX_MANIFEST_BYTES) or ""))
-    return {_plain(n) for n in names}
+    return {plain_name(n) for n in names}
 
 
 def _is_copy(title: str, below: Path) -> bool:
     """Whether the folder is of code from elsewhere: named as such, or after the library."""
-    wanted = _plain(title)
+    wanted = plain_name(title)
     for i, part in enumerate(below.parts):
         if _COPIES.fullmatch(part):
             return True
         ending = i == len(below.parts) - 1  # include/curl/curlver.h is how curl's own repository looks
-        if _plain(part).startswith(wanted) and not (ending and i and below.parts[i - 1] in ("include", "src", "source")):
+        if plain_name(part).startswith(wanted) and not (ending and i and below.parts[i - 1] in ("include", "src", "source")):
             return True
     return title in ("sqlite3", "miniz", "nlohmann-json", "cjson", "mongoose", "cpp-httplib", "pugixml", "tinyxml2", "simdjson",
                      "simdutf", "miniaudio", "lodepng", "imgui", "http-parser", "llhttp", "yyjson") or title.startswith(("stb_", "dr_"))  # fmt: skip
@@ -363,6 +377,18 @@ def _is_c_library(folder: Path) -> bool:
     return any(n.endswith((".h", ".hpp", ".c", ".cc", ".cpp", ".cxx", ".hh")) for n in names + below)
 
 
+def _has_c(folder: Path) -> bool:
+    """Whether there is C or C++ in ``folder``, down to where a library most often has its headers."""
+    if folder.is_symlink() or any((folder / n).exists() for n in ("go.mod", "Cargo.toml", "setup.py", "pyproject.toml", "package.json", "composer.json")):
+        return False
+    for directory, folders, names in os.walk(folder):
+        if any(n.endswith((".h", ".hpp", ".c", ".cc", ".cpp", ".cxx", ".hh")) for n in names):
+            return True
+        if len(Path(directory).relative_to(folder).parts) >= 3:
+            folders.clear()
+    return False
+
+
 def _by_folder(folder: Path) -> tuple[str, str | None]:
     """The name of a library's folder, and the version its build files or its name give."""
     m = re.fullmatch(rf"(.+?)[-_]{_NUMBER}", folder.name)
@@ -408,7 +434,7 @@ def _notes(folder: Path, name: str) -> _Notes:
         text = (_read_text(Path(entry.path), 4_000_000) or "")[:200_000]
         # Of a repository only what is said to be the source: a README links to many.
         source = re.search(r"(?i)(?:source|upstream|url|taken|download|copied|imported|vendored?|available at|original)[^\n]{0,60}?\s*\n?[^\n]{0,60}?"
-                           r"(https?://(?:github|gitlab)\.com/[\w.-]+/[\w.-]+?)(?=[/)\s>\]`#]|\.git|\.?$)", text, re.M) or re.search(
+                           r"(https?://(?:github|gitlab)\.com/[\w.-]+/[\w.-]+?)(?=[/)\s>\]`#]|\.git|\.?$)(?!/\S*(?:issues|pull|merge_requests)/)", text, re.M) or re.search(
                            r"(https?://github\.com/[\w.-]+/[\w.-]+)/(?:commit|tree)/[0-9a-f]{40}", text)  # fmt: skip
         repository = repository or (source[1].rstrip(".") if source else "")
         if not _LOG.fullmatch(entry.name):
@@ -419,6 +445,10 @@ def _notes(folder: Path, name: str) -> _Notes:
                 or re.search(rf"(?i)\btag:\s*{_NUMBER}", text)
                 or title and re.search(rf"(?i)\b(?:lib)?{title}(?:[-_]c)?(?: version)?[ -]{_NUMBER}(?=[\s\])]|$)(?! or | and |\+)", text[:3000])
             )
+            said = set(re.findall(rf"(?im)^\W{{0,6}}version\W{{0,3}}{_NUMBER}[ \t]*$", text))
+            if len(said) > 1:  # a list of changes in it
+                version = version or max(said, key=_order)
+                continue
         else:
             stated = title and re.search(rf"(?i)\b(?:lib)?{title}[ -]v?{_NUMBER}\b", text) or re.search(
                 rf"(?im)^\W{{0,4}}(?:[\w-]+ )?(?:release|version|v)?\W{{0,3}}{_NUMBER}(?=[\s:)\]]|$)", text[:6000])  # fmt: skip
@@ -429,16 +459,17 @@ def _notes(folder: Path, name: str) -> _Notes:
 def _own_version(folder: Path, itself: set[str]) -> bool:
     """Whether a folder is a part of the project that has a build of its own: ``project(utf8_range VERSION ${protobuf_VERSION})``."""
     text = _read_text(folder / "CMakeLists.txt", MAX_MANIFEST_BYTES) or ""
-    return any(_plain(m) in itself for m in re.findall(r"\bVERSION\s+\"?\$\{(\w+?)_VERSION\}", text))
+    return any(plain_name(m) in itself for m in re.findall(r"\bVERSION\s+\"?\$\{(\w+?)_VERSION\}", text))
 
 
 def _macro(folder: Path, name: str) -> str | None:
     """The version in a macro named after the library, or in the only full set of numbers there is."""
     headers: list[Path] = []
-    for place in dict.fromkeys((folder, folder / "include", folder / "src", folder / name, folder / "include" / name, *sorted(p for p in folder.glob("*") if p.is_dir())[:12])):
+    for place in dict.fromkeys((folder, folder / "include", folder / "src", folder / name, folder / "include" / name, *sorted(p for p in folder.glob("*") if p.is_dir())[:12],
+                                 *sorted(folder.glob("include/*"))[:6], *sorted(folder.glob("*/include/*"))[:6])):  # fmt: skip
         if place.is_dir() and not _SKIPPED.fullmatch(place.name):
             headers += [p for p in sorted(place.glob("*.h*")) + sorted(place.glob("*.c")) + sorted(place.glob("META*")) + sorted(place.glob("*.opam")) if p.is_file()]
-    wanted = _plain(name)
+    wanted = plain_name(name)
     sets: set[str] = set()
     package = None
     dated: set[str] = set()
@@ -446,8 +477,11 @@ def _macro(folder: Path, name: str) -> str | None:
         text = _header(path)
         if path.suffix in (".opam", "") and (m := re.search(rf'(?m)^version\s*[:=]\s*"{_NUMBER}"', text)):
             return m[1]
+        # What the vendoring of R's cpp11 writes, a constant of C++, or what made the file.
+        if m := re.search(rf"(?mi)^\W*(?:{re.escape(name)} version: |loader generated by {re.escape(name)} |constexpr [\w: ]+\b{re.escape(name)}_VERSION = \"){_NUMBER}", text[:20_000]):
+            return m[1]
         for macro, value in re.findall(r'define (\w*?)_?VERSION(?:_?STR(?:ING)?|_TEXT)?(?:_LONG)? "[vV]?(\d+(?:(?:\.|, )\d+)+[\w.-]*)', text):
-            short, value = _plain(macro), value.replace(", ", ".")
+            short, value = plain_name(macro), value.replace(", ", ".")
             if short in ("package", "") and "config" in path.name:
                 package = package or value
             elif short and (short in wanted or wanted in short or _initials(name).startswith(short)):
@@ -455,12 +489,12 @@ def _macro(folder: Path, name: str) -> str | None:
         for prefix in dict.fromkeys(re.findall(r"define (\w+?)_?VER(?:SION)?_MAJOR \(?\d+", text)):
             numbers = [re.search(rf"define {prefix}_?VER(?:SION)?_(?:{part}) \(?(\d+)", text) for part in ("MAJOR", "MINOR", "PATCH|MICRO|REVISION|BUILD|TINY")]
             if all(numbers):
-                value, short = ".".join(m[1] for m in numbers if m), _plain(prefix)
+                value, short = ".".join(m[1] for m in numbers if m), plain_name(prefix)
                 if short in wanted or wanted in short or _initials(name).startswith(short):
                     return value
                 if path.parent in (folder, folder / "include"):
                     sets.add(value)
-        if m := re.search(rf"(?mi)^\W*@version\s+{_NUMBER}\s*$", text[:3000]):
+        if m := re.search(rf"(?mi)^[\W_]*@?version:?\s+{_NUMBER}\s*$", text[:3000]):
             dated.add(m[1])
         if wanted.startswith("treesitter") and path.name == "parser.c":  # a grammar has its version at the very end
             m = re.search(r"\.major_version = (\d+),\s*\.minor_version = (\d+),\s*\.patch_version = (\d+)", _tail(path))
@@ -578,7 +612,7 @@ def _entry(found: Listing, entry: dict[str, str], known: dict[str, Component]) -
     licence = [entry["license"]] if entry["license"] and len(entry["license"]) < 80 else []
     if name.lower() in _TOOLS or not (version or revision):  # what is not known is of no use here
         return
-    same = known.get(_plain(name)) or known.get(_plain(entry["url"].rstrip("/").rpartition("/")[2].removesuffix(".git")))
+    same = known.get(plain_name(name)) or known.get(plain_name(entry["url"].rstrip("/").rpartition("/")[2].removesuffix(".git")))
     if same is not None:  # its own header has said which version it is
         if licence and not same.licenses:
             same.licenses = _license_choices(licence)

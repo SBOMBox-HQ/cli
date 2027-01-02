@@ -7,12 +7,19 @@ import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from sbombox_core.util.licenses import is_valid_spdx_license, normalize_license_expression
+from sbombox_core.util.licenses import (
+    NO_LICENSE_DOCUMENT,
+    NO_LICENSE_TEXT,
+    OTHERS_REFERENCE,
+    OWN_REFERENCE,
+    is_valid_spdx_license,
+    normalize_license_expression,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from sbombox_core.model.common import LicenseChoice
+    from sbombox_core.model.common import ExternalDocument, LicenseChoice
     from sbombox_core.model.component import Component
     from sbombox_core.model.sbom import Sbom
 
@@ -49,11 +56,24 @@ def full_name(component: Component) -> str:
 
 
 class LicenseTexts:
-    """SPDX expressions for licences, giving those SPDX does not list a ``LicenseRef`` of their own."""
+    """SPDX expressions for licences, and what the document must say about each ``LicenseRef`` in them.
 
-    def __init__(self) -> None:
-        #: LicenseRef id -> (name, text)
-        self.custom: dict[str, tuple[str, str]] = {}
+    Licences that SPDX does not list get a ``LicenseRef`` of their own.
+    """
+
+    def __init__(self, additions: bool = False) -> None:
+        #: Whether the format can define an ``AdditionRef``: SPDX 3 can, 2.3 does not have them.
+        self._additions = additions
+        self._defined: dict[str, tuple[str | None, str | None]] = {}
+        #: The other documents that the expressions refer to, by the name they have in this one.
+        self.documents: dict[str, ExternalDocument] = {}
+
+    def definitions(self) -> dict[str, tuple[str | None, str]]:
+        """Reference -> the licence's name, if it has one, and its text. Without a text it says so."""
+        return {
+            ref: (name, text or (name if name and not OWN_REFERENCE.match(name) else NO_LICENSE_TEXT))
+            for ref, (name, text) in self._defined.items()
+        }
 
     def expression(self, choices: list[LicenseChoice]) -> str | None:
         parts = [p for choice in choices if (p := self._one(choice))]
@@ -63,15 +83,73 @@ class LicenseTexts:
         return parts[0] if len(parts) == 1 else " AND ".join(f"({p})" if " " in p else p for p in parts)
 
     def _one(self, choice: LicenseChoice) -> str | None:
-        name = choice.expression or (choice.license.id or choice.license.name if choice.license else None)
+        licence = None if choice.expression else choice.license
+        name = choice.expression or (licence.id or licence.name if licence else None)
         if not name or name.upper() in _RESERVED:
             return None
+        text = licence.text if licence else None
+        if licence:
+            for ref, said in choice.references.items():  # the input called this licence so
+                if name in (ref, said.name):
+                    return self._define(ref, said.name, said.text)
         if is_valid_spdx_license(name):
-            return normalize_license_expression(name) or name
-        ref = f"LicenseRef-{re.sub(r'[^A-Za-z0-9.-]+', '-', name).strip('-')[:80] or 'unnamed'}"
-        while ref in self.custom and self.custom[ref][0] != name:
+            expression = self._expression(normalize_license_expression(name) or name, choice, text)
+            if expression:
+                return expression
+        if own := OWN_REFERENCE.findall(name):  # its references are no longer any: keep what they stood for
+            known = {ref: choice.references.get(ref) for ref in own}
+            about = [f"{ref}: {(d and (d.text or d.name)) or NO_LICENSE_TEXT}" for ref, d in known.items()]
+            text = text or "\n\n".join([name, *about])
+        return self._define(f"LicenseRef-{name.removeprefix('LicenseRef-')}", name, text, named_after=True)
+
+    def _expression(self, expression: str, choice: LicenseChoice, text: str | None) -> str | None:
+        """*expression* with its references defined; ``None`` if this SPDX version cannot hold one of them."""
+        words = re.split(r"([\s()]+)", expression)
+        own = [i for i in range(0, len(words), 2) if words[i].startswith(("LicenseRef-", "AdditionRef-"))]
+        for i in own:
+            addition = i > 1 and words[i - 2] == "WITH"
+            if words[i].startswith("AdditionRef-") != addition or (addition and not self._additions):
+                return None
+        for i in range(0, len(words), 2):
+            if other := OTHERS_REFERENCE.fullmatch(words[i]):
+                known, addition = choice.documents.get(other[1]), other[2].startswith("AdditionRef-")
+                if addition != (i > 1 and words[i - 2] == "WITH") or (addition and not (self._additions and known)):
+                    return None
+                if known is not None and (self._additions or (known.algorithm and known.digest)):
+                    words[i] = f"{self._document(other[1], known)}:{other[2]}"
+                else:  # a name that nothing in this document would explain
+                    words[i] = self._define(f"LicenseRef-{words[i]}", words[i], NO_LICENSE_DOCUMENT, named_after=True)
+        if len(words) > 1:
+            text = None  # of the whole, not of one licence in it
+        for i in own:
+            said = choice.references.get(words[i])
+            words[i] = self._define(words[i], said.name if said else None, said.text if said else text)
+        return "".join(words)
+
+    def _document(self, ref: str, document: ExternalDocument) -> str:
+        """The name of *document* in this one: *ref*, or another if that already stands for a different document."""
+        while self.documents.setdefault(ref, document) != document:
             ref += "-x"
-        self.custom[ref] = (name, (choice.license.text if choice.license else None) or name)
+        return ref
+
+    def _define(self, ref: str, name: str | None, text: str | None, named_after: bool = False) -> str:
+        """Define *ref*, under another name if it already stands for something else, and return that name.
+
+        A reference made from a licence's name stands for the name, whatever text came with it.
+        """
+        kind, _, rest = given = ref.partition("-")
+        rest = re.sub(r"[^A-Za-z0-9.-]+", "-", rest)
+        if not named_after and rest != given[2]:
+            name = name or ref  # SPDX does not allow the reference as it was given
+        ref = f"{kind}-{rest.strip('-')[: 80 if named_after else None] or 'unnamed'}"
+        while ref in self._defined:
+            known_name, known_text = self._defined[ref]
+            same_name = name is None or known_name is None or name == known_name
+            if same_name and (named_after or text is None or known_text is None or text == known_text):
+                break
+            ref += "-x"
+        known_name, known_text = self._defined.get(ref, (None, None))
+        self._defined[ref] = (known_name or name, known_text or text)
         return ref
 
 

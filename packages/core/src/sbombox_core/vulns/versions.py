@@ -8,6 +8,8 @@ Components come from every ecosystem, so comparison cannot rely on one scheme:
 * PyPI uses PEP 440 (``packaging``), which is what the ecosystem defines.
 * Debian and Ubuntu packages use dpkg's algorithm: ``+deb12u3`` is older than
   ``+deb12u4``, so nothing after a ``+`` may be dropped.
+* rpm packages use rpm's algorithm, for the same reason: ``-5.el8_5`` is older
+  than ``-6.el8_5``.
 * Everything else uses a tolerant comparator that understands semver
   pre-releases (``1.0.0-rc.1``), Maven qualifiers (``1.2.3.RELEASE``,
   ``-SNAPSHOT``), Debian epochs, revisions and tildes (``1:2.3-4``,
@@ -175,6 +177,47 @@ def _deb_compare(left: str, right: str) -> int | None:
     return _deb_compare_part(a_upstream, b_upstream) or _deb_compare_part(a_revision, b_revision)
 
 
+_RPM_VERSION = re.compile(r"^(?:(\d+):)?([^:-]+)(?:-([^:-]+))?$")
+_RPM_PART = re.compile(r"\d+|[a-zA-Z]+|~|\^")
+
+
+def _rpm_compare_part(left: str, right: str) -> int:
+    """rpm's ``rpmvercmp``: numbers before letters, ``~`` before the end of the text, ``^`` after it."""
+    a, b = _RPM_PART.findall(left), _RPM_PART.findall(right)
+    for i in range(max(len(a), len(b))):
+        x, y = a[i] if i < len(a) else "", b[i] if i < len(b) else ""
+        if x == y:
+            continue
+        for mark, first in (("~", -1), ("^", 1)):
+            if mark in (x, y):
+                other = y if x == mark else x
+                # "1^git" is after "1" and before "1.1".
+                mine = first if mark == "~" or not other else -1
+                return mine if x == mark else -mine
+        if not x or not y:
+            return 1 if x else -1
+        if x.isdigit() != y.isdigit():
+            return 1 if x.isdigit() else -1
+        if x.isdigit() and int(x) == int(y):
+            continue
+        return (1 if int(x) > int(y) else -1) if x.isdigit() else (1 if x > y else -1)
+    return 0
+
+
+def _rpm_compare(left: str, right: str) -> int | None:
+    """Compare two rpm versions (``epoch:version-release``), or None if either is not one."""
+    a, b = _RPM_VERSION.match(left.strip()), _RPM_VERSION.match(right.strip())
+    if a is None or b is None:
+        return None
+    epochs = int(a[1] or 0), int(b[1] or 0)
+    if epochs[0] != epochs[1]:
+        return 1 if epochs[0] > epochs[1] else -1
+    order = _rpm_compare_part(a[2], b[2])
+    if order or a[3] is None or b[3] is None:  # without a release it is any of that version
+        return order
+    return _rpm_compare_part(a[3], b[3])
+
+
 def compare(left: str, right: str, ecosystem: str = "") -> int | None:
     """Return -1, 0 or 1 comparing two versions, or None if either is unreadable."""
     if _is_pypi(ecosystem):
@@ -184,8 +227,9 @@ def compare(left: str, right: str, ecosystem: str = "") -> int | None:
             pass
         else:
             return (a > b) - (a < b)
-    if (ecosystem or "").strip().lower() == "deb":
-        result = _deb_compare(str(left), str(right))
+    system = (ecosystem or "").strip().lower()
+    if system in ("deb", "rpm"):
+        result = (_deb_compare if system == "deb" else _rpm_compare)(str(left), str(right))
         if result is not None:
             return result
     a_key, b_key = _generic_key(str(left)), _generic_key(str(right))
@@ -202,6 +246,19 @@ _OPERATORS = {
     "=": lambda c: c == 0,
     "==": lambda c: c == 0,
 }
+
+
+#: ``1.14.1-9.module+el8.0.0+4108`` (Rocky, Red Hat) and ``1.14.1-9.module_el8.3.0`` (AlmaLinux).
+_MODULE = re.compile(r"\.module[+_]")
+
+
+def other_build(version: str, fix: str, ecosystem: str) -> bool:
+    """Whether ``fix`` is for another build of an rpm than ``version``: one is part of a module and one is not.
+
+    The two are updated apart, so python3-chardet 3.0.4-7.el8 is not waiting
+    for 3.0.4-19.module+el8, which belongs to another Python.
+    """
+    return ecosystem == "rpm" and bool(_MODULE.search(version)) != bool(_MODULE.search(fix))
 
 
 def _constraints_hold(version: str, constraints: list, ecosystem: str) -> bool:
@@ -245,6 +302,8 @@ def _events_hold(version: str, events: list, ecosystem: str) -> bool:
                 continue
         if high is None:
             return True
+        if other_build(version, high, ecosystem):
+            continue
         result = compare(version, high, ecosystem)
         if result is None:
             continue

@@ -32,6 +32,7 @@ def privacy_report(
             "type": "score",
             "total": result.total,
             "grade": result.grade.value,
+            "graded": result.graded,
             "profile": result.profile,
             "core_version": result.core_version,
             "timestamp": result.timestamp.isoformat(),

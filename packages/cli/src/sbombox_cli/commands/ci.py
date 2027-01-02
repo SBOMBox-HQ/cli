@@ -5,6 +5,7 @@ from typing import Any
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 console = Console()
 
@@ -46,6 +47,7 @@ def trust_repository(
         raise typer.Exit(code=2)
     rule = build_rule(forge, repository, branch)
     with ApiClient(load_config()) as client:
+        project_id = client.resolve_project(project_id)
         merged, changed = merge_rule(client.get_trust_rules(project_id), rule)
         if changed:
             client.set_trust_rules(project_id, merged)
@@ -60,7 +62,7 @@ def trust(
     repo: str = typer.Option(None, "--repo", help="Repository as owner/name (GitHub) or group/project (GitLab). Default: the git origin."),
     provider: str = typer.Option(None, "--provider", help="github or gitlab. Default: inferred from the origin URL."),
     branch: str = typer.Option(None, "--branch", help="Allow uploads from this branch only. Default: any branch."),
-    project: str = typer.Option(None, "--project", "-p", help="Project UUID (overrides config)."),
+    project: str = typer.Option(None, "--project", "-p", help="Project UUID or org/project (overrides config)."),
 ) -> None:
     """Let a repository's pipelines upload SBOMs with no stored token.
 
@@ -79,12 +81,12 @@ def trust(
     try:
         trust_repository(project_id, repo=repo, provider=provider, branch=branch)
     except ApiError as exc:
-        console.print(f"[red]Could not update trust rules:[/red] {exc}")
+        console.print(f"[red]Could not update trust rules:[/red] {escape(str(exc))}")
         raise typer.Exit(code=exc.exit_code) from exc
 
 
 @app.command("show", help="List the repositories allowed to upload to the project.")
-def show(project: str = typer.Option(None, "--project", "-p", help="Project UUID (overrides config).")) -> None:
+def show(project: str = typer.Option(None, "--project", "-p", help="Project UUID or org/project (overrides config).")) -> None:
     """List the repositories allowed to upload to this project."""
     from sbombox_cli.api_client import ApiClient, ApiError
     from sbombox_cli.config import load_config
@@ -96,9 +98,9 @@ def show(project: str = typer.Option(None, "--project", "-p", help="Project UUID
         raise typer.Exit(code=2)
     try:
         with ApiClient(config) as client:
-            rules = client.get_trust_rules(project_id).get("identities") or []
+            rules = client.get_trust_rules(client.resolve_project(project_id)).get("identities") or []
     except ApiError as exc:
-        console.print(f"[red]{exc}[/red]")
+        console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(code=exc.exit_code) from exc
     if not rules:
         console.print("No repositories trusted yet. Run `sbombox ci trust` in the repository.")

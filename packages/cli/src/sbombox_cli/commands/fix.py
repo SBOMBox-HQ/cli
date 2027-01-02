@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 app = typer.Typer(help="Auto-fix SBOM issues.")
 console = Console()
@@ -24,7 +25,7 @@ def fix(
         original = sbom_path.read_bytes()
         result = fix_document(original)
     except Exception as exc:
-        console.print(f"[red]Fix failed:[/red] {exc}")
+        console.print(f"[red]Fix failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=4)
     if dry_run:
         console.print(f"[bold]Dry run:[/bold] {len(result.changes)} change(s) would be applied:")

@@ -14,6 +14,7 @@ from sbombox_core.enrich.client import RegistryUnreachableError
 from sbombox_core.model.common import ExternalReference
 from sbombox_core.vulns.packages import bounded_ranges
 from sbombox_core.vulns.scan import ScanResult, scan
+from sbombox_core.vulns.versions import compare
 
 from .test_package_sources import _sbom
 
@@ -48,6 +49,10 @@ class Osv:
             return httpx.Response(200, json={"result": self.products})
         if host == "raw.githubusercontent.com":
             return httpx.Response(200, json={"vulnerabilities": [{"cveID": i} for i in self.exploited]})
+        if path == "/v1/querybatch" and any(
+            "%/" in q.get("package", {}).get("purl", "") for q in json.loads(request.content)["queries"]
+        ):
+            return httpx.Response(400, json={"code": 3, "message": "invalid purl"})
         if path == "/v1/querybatch":
             return httpx.Response(
                 200, json={"results": [self._answer(q) for q in json.loads(request.content)["queries"]]}
@@ -113,14 +118,18 @@ def test_what_goes_to_osv_is_a_name_and_a_version_only() -> None:
          {"package": {"name": "openssl", "ecosystem": "Debian:12"}, "version": "3.0.11-1~deb12u2"}),
         ("pkg:rpm/almalinux/openssl-libs@3.0.7-6.el9_2?epoch=1&distro=almalinux-9.2",
          {"package": {"name": "openssl-libs", "ecosystem": "AlmaLinux:9"}, "version": "1:3.0.7-6.el9_2"}),
+        ("pkg:rpm/redhat/openssl-libs@3.0.7-24.el9?arch=x86_64&epoch=1&distro=rhel-9.3",
+         {"package": {"name": "openssl-libs", "ecosystem": "Red Hat"}, "version": "1:3.0.7-24.el9"}),
         (f"pkg:github/curl/curl@{COMMIT}", {"commit": COMMIT}),
         ("pkg:github/ImageMagick/ImageMagick@7.1.0-20",
          {"package": {"name": "https://github.com/imagemagick/imagemagick", "ecosystem": "GIT"}, "version": "7.1.0-20"}),
         ("pkg:vcpkg/openssl@3.0.1",
          {"package": {"name": "https://github.com/openssl/openssl", "ecosystem": "GIT"}, "version": "3.0.1"}),
-        ("pkg:vcpkg/pcre2@10.39",
-         {"package": {"name": "https://github.com/pcre2project/pcre2", "ecosystem": "GIT"}, "version": "pcre2-10.39"}),
+        ("pkg:vcpkg/libpng@1.6.39",
+         {"package": {"name": "https://github.com/pnggroup/libpng", "ecosystem": "GIT"}, "version": "1.6.39"}),
         ("pkg:generic/python@3.12", {"package": {"name": "python", "ecosystem": "Bitnami"}, "version": "3.12.0"}),
+        ("pkg:generic/ruby@2.7.6", {"package": {"name": "ruby", "ecosystem": "Bitnami"}, "version": "2.7.6"}),
+        ("pkg:generic/java@21.0.2+13", {"package": {"name": "java", "ecosystem": "Bitnami"}, "version": "21.0.2"}),
         ("pkg:swift/github.com/apple/swift-nio@2.0.0",
          {"package": {"name": "github.com/apple/swift-nio", "ecosystem": "SwiftURL"}, "version": "2.0.0"}),
     ],
@@ -139,7 +148,7 @@ def test_each_kind_of_package_is_asked_about_as_its_advisories_name_it(purl: str
         ("pkg:golang/k8s.io/client-go@v0.0.0", "no version"),
         ("pkg:cocoapods/Alamofire@5.0.0", "no advisories for cocoapods packages"),
         ("pkg:vcpkg/obscure@1.0", "no source repository"),
-        ("pkg:rpm/fedora/bash@5.2?distro=fedora-40", "rpm package of a distribution or release OSV does not cover"),
+        ("pkg:rpm/fedora/bash@5.2?distro=fedora-40", "rpm package of a distribution or release that `scan` does not cover"),
     ],
 )
 def test_what_cannot_be_checked_is_said(purl: str, reason: str) -> None:
@@ -160,6 +169,61 @@ def test_debians_notice_and_record_of_one_cve_are_one_finding_rated_by_the_cve()
     assert set(found) == {"CVE-2026-7", "DSA-2"}
     assert (found["CVE-2026-7"].level, found["CVE-2026-7"].summary) == ("CRITICAL", "Crash")
     assert found["CVE-2026-7"].fixed == "3.0.14-1~deb12u2"
+
+
+def _red_hat(name: str, *affected: tuple[str, str, str], upstream: list[str]) -> dict[str, Any]:
+    """An advisory with ``(product and release, package, fixed in)`` for each."""
+    entries = [_record("", package, fixed=fixed, eco=f"Red Hat:{product}")["affected"][0] for product, package, fixed in affected]
+    return {"id": name, "affected": entries, "upstream": upstream, "summary": "Red Hat Security Advisory: openssl"}
+
+
+def test_red_hat_packages_are_checked_against_the_advisories_of_their_release() -> None:
+    osv = Osv({"openssl-libs": [
+        _red_hat("RHSA-1", ("enterprise_linux:8::baseos", "openssl-libs", "1:1.1.1k-12.el8_9"),
+                 ("enterprise_linux:9::baseos", "openssl-libs", "1:3.0.7-25.el9_3"), upstream=["CVE-2026-1", "CVE-2026-2"]),
+        # Fixed later in another release, in extended support and in another product, and in this release already.
+        _red_hat("RHSA-2", ("enterprise_linux:10.0", "openssl-libs", "1:3.2.2-16.el10"), upstream=["CVE-2026-3"]),
+        _red_hat("RHSA-3", ("rhel_eus:9.4::baseos", "openssl-libs", "1:3.0.7-28.el9_4"), upstream=["CVE-2026-4"]),
+        _red_hat("RHSA-4", ("enterprise_linux:9::baseos", "openssl-libs", "1:3.0.7-24.el9"),
+                 ("enterprise_linux:9::baseos", "openssl-fips-provider", "1:3.0.7-99.el9"),
+                 ("jboss_core_services:1::el8", "openssl-libs", "1:3.9.9-1.el8jbcs"), upstream=["CVE-2026-5"]),
+        _red_hat("RHSA-5", ("enterprise_linux:9::appstream", "openssl-libs", "1:3.0.7-27.el9"), upstream=["CVE-2026-6"]),
+    ]})  # fmt: skip
+    osv.exploited = ["CVE-2026-2"]
+    result = osv.scan(["pkg:rpm/redhat/openssl-libs@3.0.7-24.el9?arch=x86_64&epoch=1&distro=rhel-9.3"])
+    assert (result.checked, result.unchecked) == (1, {})
+    found = {f.id: f for f in result.findings}
+    assert {name: f.fixed for name, f in found.items()} == {"RHSA-1": "1:3.0.7-25.el9_3", "RHSA-5": "1:3.0.7-27.el9"}
+    assert found["RHSA-1"].covers == ["CVE-2026-1", "CVE-2026-2"]
+    # An advisory is as exploited as any CVE it fixes.
+    assert (found["RHSA-1"].exploited, found["RHSA-5"].exploited) == (True, False)
+
+
+@pytest.mark.parametrize(
+    ("eco", "distro"),
+    [("Red Hat:enterprise_linux:9::appstream", "rhel-9.3"), ("Rocky Linux:9", "rocky-9.3"), ("AlmaLinux:9", "almalinux-9.3")],
+)
+def test_an_rpm_left_out_of_an_advisory_is_found_by_its_source(eco: str, distro: str) -> None:
+    osv = Osv({"vim": [_record("RHSA-1", "vim", fixed="2:8.2.2637-22.el9", eco=eco, upstream=["CVE-2026-1"])]})
+    owner = {"rhel": "redhat"}.get(distro[:4], distro.split("-")[0])
+    purl = f"pkg:rpm/{owner}/vim-minimal@8.2.2637-20.el9?epoch=2&distro={distro}&upstream=vim-8.2.2637-{{}}.el9.src.rpm"
+    assert [(f.id, f.package, f.fixed) for f in osv.scan([purl.format(20)]).findings] == [("RHSA-1", "vim-minimal", "2:8.2.2637-22.el9")]
+    # With a version of its own, what fixed the source says nothing about it.
+    assert osv.scan([purl.format(19)]).findings == []
+
+
+@pytest.mark.parametrize(
+    ("version", "fixes"),
+    [("3.0.4-7.el8", ["0:3.0.4-9.el8"]), ("3.0.4-7.module%2Bel8.1.0%2B3111", ["0:3.0.4-19.module+el8.9.0+19644"])],
+)
+@pytest.mark.parametrize(("distro", "eco"), [("redhat", "Red Hat:enterprise_linux:8::appstream"), ("rocky", "Rocky Linux:8")])
+def test_a_module_and_the_same_package_outside_it_are_fixed_apart(version: str, fixes: list[str], distro: str, eco: str) -> None:
+    osv = Osv({"python3-chardet": [
+        _record("RHSA-1", "python3-chardet", fixed="0:3.0.4-19.module+el8.9.0+19644", eco=eco, upstream=["CVE-2026-1"]),
+        _record("RHSA-2", "python3-chardet", fixed="0:3.0.4-9.el8", eco=eco, upstream=["CVE-2026-2"]),
+    ]})  # fmt: skip
+    release = "rhel-8.8" if distro == "redhat" else "rocky-8.8"
+    assert [f.fixed for f in osv.scan([f"pkg:rpm/{distro}/python3-chardet@{version}?distro={release}"]).findings] == fixes
 
 
 def _of_a_library(name: str, *spans: tuple[str, str, str]) -> dict[str, Any]:
@@ -187,6 +251,47 @@ def test_a_library_is_matched_by_nvds_version_numbers_where_a_record_has_them(pu
     found = {f.id: f.fixed for f in osv.scan([purl]).findings}
     # The last has no version numbers, so OSV's own answer stands.
     assert found == {"CVE-2026-1": "7.1.6", "CVE-2026-3": "8.0", "CVE-2026-6": ""}
+
+
+def test_a_repository_osv_spells_in_two_ways_is_asked_about_in_both() -> None:
+    osv = Osv()
+    osv.scan(["pkg:vcpkg/pcre2@10.39"])
+    asked = {(q["package"]["name"], q["version"]) for q in osv.queries if "version" in q}
+    assert asked == {(f"https://github.com/{owner}/pcre2", "pcre2-10.39") for owner in ("pcre2project", "PCRE2Project")}
+
+
+def test_a_library_that_nvd_moved_to_another_vendor() -> None:
+    osv = Osv({"https://github.com/mbed-tls/mbedtls": [
+        _of_a_library("CVE-2026-1", ("trustedfirmware:mbed_tls", "0", "3.6.4")), _of_a_library("CVE-2026-2", ("arm:mbed_tls", "0", "3.0")),
+    ]})  # fmt: skip
+    assert {f.id for f in osv.scan(["pkg:generic/mbedtls@2.28.0"]).findings} == {"CVE-2026-1", "CVE-2026-2"}
+
+
+@pytest.mark.parametrize("name", ["tomcat", "tomcat-lib", "tomcat-servlet-4.0-api"])
+def test_an_rpm_named_after_tomcat_is_judged_as_any_other_rpm(name: str) -> None:
+    def advisory(which: str, release: str, fixed: str) -> dict[str, Any]:
+        return _record(f"RHSA-{which}", name, fixed=fixed, eco=f"Red Hat:enterprise_linux:{release}")
+
+    osv = Osv({name: [advisory("1", "9::appstream", "1:9.0.87-2.el9_4.1"), advisory("2", "8::appstream", "1:9.0.87-5.el8_10"), advisory("3", "10.0", "1:10.1.40-1.el10")]})
+    found = osv.scan([f"pkg:rpm/redhat/{name}@9.0.87-1.el9_4.1?arch=noarch&epoch=1&distro=rhel-9.4"]).findings
+    assert [f.id for f in found] == ["RHSA-1"]
+
+
+def test_embedded_tomcat_has_the_vulnerabilities_of_tomcat() -> None:
+    def tomcat(name: str, summary: str) -> dict[str, Any]:
+        return _record(f"BIT-tomcat-{name}", "tomcat", fixed="10.1.63", eco="Bitnami", aliases=[f"CVE-{name}"], summary=summary)
+
+    osv = Osv({"tomcat": [tomcat("2026-1", "Apache Tomcat: request smuggling"), tomcat("2026-2", "Apache Tomcat: DoS via WebSocket chat example")]})
+    [found] = osv.scan(["pkg:maven/org.apache.tomcat.embed/tomcat-embed-core@10.1.54"]).findings
+    assert (found.id, found.fixed) == ("CVE-2026-1", "10.1.63")
+    assert [q["version"] for q in osv.queries if "version" in q] == ["10.1.54"]
+
+
+@pytest.mark.parametrize("purl", ["pkg:generic/circleci/node@6.1.0", "pkg:generic/java@21"])
+def test_what_only_shares_a_name_or_is_any_release_is_not_asked_about(purl: str) -> None:
+    osv = Osv()
+    osv.scan([purl])
+    assert osv.queries == []
 
 
 def test_an_advisory_osv_does_not_give_for_the_version_needs_a_version_number() -> None:
@@ -325,3 +430,37 @@ def test_records_and_lists_come_from_the_cache_the_second_time(tmp_path: Path) -
     osv.fetched.clear()
     assert osv.scan(["pkg:npm/x@1"], cache=cache).findings == first.findings
     assert osv.fetched == ["api.osv.dev/v1/querybatch"]
+
+
+def test_one_package_url_osv_cannot_read_does_not_stop_the_scan() -> None:
+    osv = Osv({"pkg:npm/x@1": [_record("GHSA-1", "x")]})
+    result = osv.scan(["pkg:npm/a@1", "pkg:npm/%/bad@1", "pkg:npm/x@1"])
+    assert [f.id for f in result.findings] == ["GHSA-1"]
+    assert result.checked == 2
+    assert result.unchecked == {"not a package URL OSV can read": 1}
+
+
+@pytest.mark.parametrize(("version", "found"), [("2.9.0", ["GHSA-1"]), ("3.0.0", []), ("3.1.0", [])])
+def test_a_version_after_the_last_one_github_knows_to_be_affected_is_not_reported(version: str, found: list[str]) -> None:
+    record = _record("GHSA-1", "x")
+    record["affected"][0]["database_specific"] = {"last_known_affected_version_range": "< 3.0.0"}
+    osv = Osv({f"pkg:npm/x@{version}": [record]})
+    assert [f.id for f in osv.scan([f"pkg:npm/x@{version}"]).findings] == found
+
+
+def test_one_entry_without_an_end_keeps_the_report() -> None:
+    record = _record("GHSA-1", "x")
+    record["affected"][0]["database_specific"] = {"last_known_affected_version_range": "< 3.0.0"}
+    record["affected"].append(_record("GHSA-1", "x")["affected"][0])
+    assert Osv({"pkg:npm/x@4.0.0": [record]}).scan(["pkg:npm/x@4.0.0"]).findings
+
+
+@pytest.mark.parametrize(
+    ("older", "newer"),
+    [
+        ("1:1.1.1k-5.el8_5", "1:1.1.1k-6.el8_5"), ("1.1.1k-5.el8", "1:1.0-1.el8"), ("1.0~rc1-1", "1.0-1"),
+        ("1.0-1", "1.0^git1-1"), ("1.0^git1-1", "1.0.1-1"), ("1.9-1", "1.10-1"), ("1.0a-1", "1.0.1-1"),
+    ],
+)  # fmt: skip
+def test_rpm_versions_compare_as_rpm_does(older: str, newer: str) -> None:
+    assert (compare(older, newer, "rpm"), compare(newer, older, "rpm"), compare(newer, newer, "rpm")) == (-1, 1, 0)

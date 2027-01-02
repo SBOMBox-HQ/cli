@@ -157,3 +157,16 @@ def test_push_uploads_yocto_archive_as_file(tmp_path, monkeypatch):
     client._client = httpx.Client(transport=httpx.MockTransport(handler), base_url="https://api.example")
     assert client.upload_sbom("p1", archive)["id"] == "s1"
     assert seen["type"].startswith("multipart/form-data")
+
+
+def test_an_error_keeps_what_is_in_square_brackets(tmp_path, monkeypatch):
+    from sbombox_core import sign as core_sign
+
+    def unavailable(*_, **__):
+        raise core_sign.SigningUnavailable("Signing needs the sigstore extra: pip install 'sbombox-core[sigstore]' [/red]")
+
+    monkeypatch.setattr(core_sign, "sign_file", unavailable)
+    (tmp_path / "sbom.json").write_text("{}")
+    result = CliRunner().invoke(app, ["sign", str(tmp_path / "sbom.json")])
+    assert result.exit_code == 5
+    assert "sbombox-core[sigstore]" in " ".join(result.output.split())

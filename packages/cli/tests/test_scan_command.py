@@ -107,6 +107,27 @@ def test_private_packages_are_withheld(run: Any, tmp_path: Path) -> None:
     assert run().asked["private"] == ["secret"]
 
 
+def test_a_swift_package_of_the_public_index_is_not_private(run: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from sbombox_core.enrich.client import RegistryClient
+
+    asked: list[str] = []
+
+    def fetch(self: Any, url: str, **_: Any) -> Any:
+        asked.append(url)
+        return SimpleNamespace(value=["https://github.com/sparkle-project/Sparkle.git"])
+
+    monkeypatch.setattr(RegistryClient, "fetch", fetch)
+    components = [
+        {"type": "library", "name": n, "version": "2.3.0", "purl": f"pkg:swift/github.com/{owner}/{n}@2.3.0"}
+        for owner, n in (("sparkle-project", "Sparkle"), ("acme", "secret"))
+    ]
+    (tmp_path / "sbom.json").write_text(json.dumps({**SBOM, "components": components}))
+    assert run().asked["private"] == ["secret"]
+    assert len(asked) == 1 and "acme" not in asked[0]
+
+
 def test_no_answer_is_not_a_pass(run: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     def unreachable(*_: Any, **__: Any) -> ScanResult:
         raise RegistryUnreachableError("api.osv.dev: no network")

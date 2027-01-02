@@ -34,7 +34,8 @@ def normalize(sbom: Sbom) -> Sbom:
     """
     normalised = sbom.model_copy(deep=True)
     normalize_sbom_metadata(normalised)
-    normalised.components = [normalize_component(c) for c in normalised.components]
+    for component in normalised.walk_components():
+        normalize_component(component)
     _complete_dependency_graph(normalised)
     _strip_embedded_vulnerabilities(normalised)
     return normalised

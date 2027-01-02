@@ -99,6 +99,9 @@ class Sbom(BaseModel):
     #: The untouched source document, kept so the SBOM can be written back out
     #: without losing fields SBOMBox does not model.
     raw_data: dict | None = None
+    #: Whether the document says that its software has no dependencies, rather than just listing none.
+    #: Read :attr:`has_no_dependencies`, which also looks at what it lists.
+    states_no_dependencies: bool = False
 
     #: Counts of entries dropped per section because they could not be modelled
     #: (a missing component ``name``, an unknown enum value, ...).  Excluded
@@ -164,6 +167,11 @@ class Sbom(BaseModel):
         """How many entries were discarded while loading, keyed by section."""
         return dict(self._dropped)
 
+    @property
+    def has_no_dependencies(self) -> bool:
+        """Whether it lists no components and says that there are none."""
+        return self.states_no_dependencies and not self.components
+
     # ------------------------------------------------------------------ lookups
 
     def iter_components(self) -> Iterator[Component]:
@@ -172,11 +180,32 @@ class Sbom(BaseModel):
             yield self.metadata.component
         yield from self.components
 
+    def walk_components(self) -> Iterator[Component]:
+        """Yield every listed component and, after each, the ones nested in it.
+
+        CycloneDX puts what a part contains inside that part. Those are
+        components of the software like any other: :attr:`components` alone
+        misses them.
+        """
+        waiting = list(reversed(self.components))
+        while waiting:
+            component = waiting.pop()
+            yield component
+            waiting.extend(reversed(component.components or []))
+
+    def flat(self) -> Sbom:
+        """This document with nested components in one list; itself when nothing is nested."""
+        if not any(component.components for component in self.components):
+            return self
+        return self.model_copy(update={"components": list(self.walk_components())})
+
     @property
     def refs(self) -> set[str]:
         """Return the set of all bom-refs / SPDXIDs known to this document."""
         found: set[str] = set()
-        for component in self.iter_components():
+        if self.metadata.component is not None and self.metadata.component.bom_ref:
+            found.add(self.metadata.component.bom_ref)
+        for component in self.walk_components():
             if component.bom_ref:
                 found.add(component.bom_ref)
         for service in self.services:
@@ -189,10 +218,10 @@ class Sbom(BaseModel):
 
     def component_by_ref(self, ref: str) -> Component | None:
         """Return the component with bom-ref *ref*, or ``None``."""
-        for component in self.iter_components():
-            if component.bom_ref == ref:
-                return component
-        return None
+        root = self.metadata.component
+        if root is not None and root.bom_ref == ref:
+            return root
+        return next((component for component in self.walk_components() if component.bom_ref == ref), None)
 
     def components_by_purl(self) -> dict[str, list[Component]]:
         """Group components by lower-cased purl (components without one omitted)."""
@@ -218,14 +247,15 @@ class Sbom(BaseModel):
 
     def summary(self) -> dict[str, int | str]:
         """Return small counts for logs, CLI output and API responses."""
+        components = list(self.walk_components())
         return {
             "format": self.format.value,
             "spec_version": self.spec_version,
-            "components": len(self.components),
+            "components": len(components),
             "dependencies": len(self.dependencies),
             "services": len(self.services),
             "vulnerabilities": len(self.vulnerabilities),
-            "with_purl": sum(1 for component in self.components if component.purl),
-            "with_version": sum(1 for component in self.components if component.version),
-            "with_license": sum(1 for component in self.components if component.licenses),
+            "with_purl": sum(1 for component in components if component.purl),
+            "with_version": sum(1 for component in components if component.version),
+            "with_license": sum(1 for component in components if component.licenses),
         }

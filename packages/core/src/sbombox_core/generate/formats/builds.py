@@ -13,6 +13,7 @@ from sbombox_core.generate.formats.listing import Listing, exact_version, sha256
 from sbombox_core.generate.formats.starlark import calls, requirements
 from sbombox_core.generate.lockfiles import _dict, _json, _str, _toml
 from sbombox_core.util.cpes import known_cpe
+from sbombox_core.util.substitute import substitute
 
 __all__: list[str] = []
 
@@ -92,7 +93,7 @@ def _bzl_calls(path: Path) -> list[tuple[str, dict[str, str]]]:
         values = {k: v if isinstance(v, str) else str(v) for k, v in given.items() if isinstance(v, str | bool)}
         if urls := given.get("urls"):
             values["urls"] = " ".join(u for u in urls if isinstance(u, str)) if isinstance(urls, list) else str(urls)
-        filled = {k: re.sub(r"\{(\w+)\}", lambda f, known=values: known.get(f[1], f[0]), v) for k, v in values.items()}
+        filled = {k: substitute(r"\{(\w+)\}", lambda f, known=values: known.get(f[1], f[0]), v) for k, v in values.items()}
         if kind == "github_release" and filled.get("repo"):
             filled["remote"] = f"https://github.com/{filled['repo']}"
         branch = filled.get("branch", "")
@@ -123,7 +124,7 @@ def _bzl_lines(text: str) -> Iterator[tuple[str, dict[str, str]]]:
         known = {**values, **given}
 
         def fill(value: str, known: dict[str, str] = known) -> str:
-            return re.sub(r"\{(\w+)\}", lambda f: known.get(f[1], f[0]), value)
+            return substitute(r"\{(\w+)\}", lambda f: known.get(f[1], f[0]), value)
 
         yield m[1], {k: fill(v) for k, v in given.items()}
 
@@ -144,6 +145,8 @@ def _bzl_source(found: Listing, name: str, urls: list[str], given: dict[str, Any
         return
     # The address of the source itself rather than of a copy somebody keeps of it.
     ordered = sorted(urls, key=lambda u: ("mirror" in u, "github.com" not in u))
+    if ordered and ordered[0].endswith(("-sources.jar", "-javadoc.jar")):
+        return
     if name and ordered and ordered[0].startswith("http") and "{" not in ordered[0] and "%" not in ordered[0]:
         file = re.match(r"([A-Za-z][\w+-]*?)[-_]v?\d", ordered[0].rpartition("/")[2])
         if file and (m := re.fullmatch(rf"(?i).*_((?:lib)?{re.escape(file[1]).replace('-', '[-_]')})", name)):  # cross_deps_zlib is zlib
@@ -329,7 +332,7 @@ def autotools(path: Path) -> Listing | None:
     for listed in re.findall(r"\bPKG_CHECK_(?:MODULES|EXISTS)\s*\(\s*(?:\[?\w+\]?\s*,)?\s*\[?([^,\])]+)", text):
         for name, wanted in re.findall(r"([A-Za-z][\w.+-]*)\s*((?:[<>=]=?\s*[\w.$]+)?)", listed):
             if not _NOT_A_LIBRARY.fullmatch(name):
-                _system_library(found, name, re.sub(r"\$?(\w+)", lambda m: values.get(m[1], m[0]), wanted), False)
+                _system_library(found, name, substitute(r"\$?(\w+)", lambda m: values.get(m[1], m[0]), wanted), False)
     return found.finish() if found.components else None
 
 

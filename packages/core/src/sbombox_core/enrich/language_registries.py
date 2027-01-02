@@ -11,6 +11,8 @@ from __future__ import annotations
 import base64
 import re
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
@@ -81,7 +83,11 @@ def repository_license(repository: str | None, refs: list[str], http: _Asker) ->
     known = list(dict.fromkeys(r for r in refs if r and _REF.fullmatch(r) and ".." not in r))
     # Most have one of the first names, so those are tried at every reference before the rare ones.
     for files, places in ((_LICENSE_FILES[:3], known), (_LICENSE_FILES[3:], known[-1:])):
-        for base, file in ((start.format(ref=ref), file) for ref in places for file in files):
+        tried = [(start.format(ref=ref), file) for ref in places for file in files]
+        for number, (base, file) in enumerate(tried):
+            if number == (1 if files[0] == "LICENSE" else 0):  # each takes a while to say it has none
+                with ThreadPoolExecutor(12) as pool:
+                    list(pool.map(partial(_text, http), (b + f for b, f in tried[number:])))
             if text := _text(http, base + file):
                 named = license_of_text(text)
                 if named == "Apache-2.0" and file == "LICENSE-APACHE":
@@ -258,6 +264,10 @@ def _conda(facts: PackageFacts, namespace: str | None, name: str, version: str, 
     if channel in ("defaults", "main", "pkgs", "r"):
         channel = "anaconda" if channel != "main" else "main"
     if not re.fullmatch(r"[\w.-]+", channel):
+        return
+    if needs <= {"supplier", "hash"} and ("hash" not in needs or not http.qualifiers.get("build")):
+        # The lockfile has the rest, or several builds, each with a digest of its own.
+        facts.supplier, facts.supplier_url = channel, f"https://anaconda.org/{channel}"
         return
     answer = _dict(http.get(f"https://api.anaconda.org/release/{_seg(channel)}/{_seg(name)}/{_seg(version)}"))
     files = [_dict(d) for d in answer.get("distributions") or []]

@@ -76,6 +76,9 @@ importers:
 
   packages/shared:
     dependencies:
+      react-dom:
+        specifier: ^19
+        version: 19.2.0(react@18.3.1)
       string-width:
         specifier: ^7
         version: 7.0.0
@@ -210,7 +213,8 @@ def test_syft_without_registries_gets_every_digest(
         result = generate_with_report(tmp_path, ["npm"], enrich=False)
     assert result.passed_over == []  # syft was asked for by name
     assert result.completion is not None and result.completion.lockfiles == [filename]
-    assert result.completion.with_hash == len(packages)
+    assert result.completion.with_hash == len(packages) - 1  # vite is for development
+    assert "vite" not in {c.name for c in result.sbom.components}
     for component in result.sbom.components:
         [found] = component.hashes
         assert (found.alg, found.content) == ("SHA-512", _digest(f"{component.name}@{component.version}").hex())
@@ -228,12 +232,11 @@ def test_npm_licences_and_graph(tmp_path: Path) -> None:
     assert licences["@acme/log@1.0.0"] == []  # a pointer to a file names no licence
     assert _graph(sbom) == {
         # ms is a development dependency that production code needs anyway, so not a direct one.
-        "root": ["@acme/log@1.0.0", "debug@2.6.9", "vite@7.0.0"],
+        "root": ["@acme/log@1.0.0", "debug@2.6.9"],
         "debug@2.6.9": ["ms@2.0.0"],
         "ms@2.0.0": [],
         "ms@2.1.3": [],
         "@acme/log@1.0.0": ["ms@2.1.3"],
-        "vite@7.0.0": [],
     }
 
 
@@ -344,7 +347,7 @@ def test_pnpm_graph_follows_peers_aliases_and_versions(tmp_path: Path) -> None:
     details = complete_sbom(sbom, tmp_path, ["npm"])
     assert details.graph_problems == []
     assert _graph(sbom) == {
-        "root": ["react-dom@19.2.0", "string-width@4.2.3", "vite@7.0.0"],
+        "root": ["react-dom@19.2.0", "string-width@4.2.3"],
         # Installed twice, once per React: both edges are real.
         "react-dom@19.2.0": ["@acme/scheduler@0.27.0", "react@18.3.1", "react@19.2.0"],
         "@acme/scheduler@0.27.0": ["react@19.2.0"],
@@ -352,7 +355,6 @@ def test_pnpm_graph_follows_peers_aliases_and_versions(tmp_path: Path) -> None:
         "react@19.2.0": [],
         "string-width@4.2.3": [],
         "string-width@7.0.0": [],
-        "vite@7.0.0": [],
     }
 
 
@@ -427,8 +429,9 @@ snapshots:
     (tmp_path / "pnpm-lock.yaml").write_text(own + PNPM_LOCK)
     sbom = _sbom(tmp_path, [*PNPM_COMPONENTS, ("pnpm", "12.0.0")])
     details = complete_sbom(sbom, tmp_path, ["npm"])
-    assert details.with_hash == len(PNPM_COMPONENTS) + 1 and details.lockfiles == ["pnpm-lock.yaml"]
-    assert _graph(sbom)["root"] == ["react-dom@19.2.0", "string-width@4.2.3", "vite@7.0.0"]
+    # Without vite, which is for development, and pnpm, which only installs the rest.
+    assert details.with_hash == len(PNPM_COMPONENTS) - 1 and details.lockfiles == ["pnpm-lock.yaml"]
+    assert _graph(sbom)["root"] == ["react-dom@19.2.0", "string-width@4.2.3"]
 
 
 # ------------------------------------------------------------------ a graph that is not exact

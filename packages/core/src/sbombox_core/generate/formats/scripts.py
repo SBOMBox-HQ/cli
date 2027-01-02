@@ -9,6 +9,7 @@ from pathlib import Path
 from sbombox_core.generate.formats.languages import _text
 from sbombox_core.generate.formats.listing import Listing
 from sbombox_core.generate.lockfiles import NESTED_DEPTH
+from sbombox_core.model import Component
 
 __all__ = ["PAGES", "bundled", "copied", "on_cdn", "page"]
 
@@ -100,7 +101,27 @@ _COPIED = {
         "swagger-ui redoc graphiql ace-builds monaco-editor xterm crypto-js sjcl jsencrypt forge uuid "
         "ejs dot pug nunjucks doT zepto headroom.js scrollreveal parallax-js particles.js lunr elasticlunr fuse.js mark.js "
         "intro.js shepherd.js tippy.js i18next numeral accounting big.js mathjs autosize inputmask cropper cropperjs "
-        "plupload blueimp-file-upload resumablejs video-js videojs flowplayer jplayer howler openlayers cesium"
+        "plupload blueimp-file-upload resumablejs video-js videojs flowplayer jplayer howler openlayers cesium "
+        "ajv amplitudejs angular-translate antd apexcharts axe-core babylonjs baguettebox.js barba.js base64-js blueimp-file-upload "
+        "bootstrap-multiselect bootstrap-notify bootstrap-slider bootstrap-switch bootstrap-tagsinput bootstrap-touchspin "
+        "bootstrap-treeview chartist chartjs-adapter-date-fns chartjs-plugin-annotation chartjs-plugin-datalabels chartjs-plugin-zoom "
+        "choices.js chroma-js ckeditor4 cldrjs compromise cookieconsent countup.js dashjs daterangepicker dayjs dexie docsearch.js "
+        "dragula driver.js easymde elliptic fast-json-patch fflate file-saver filepond filepond-plugin-file-validate-size "
+        "filepond-plugin-file-validate-type filepond-plugin-get-file frappe-charts froala-editor fullpage.js fzstd glightbox globalize "
+        "grapesjs graphology gridstack handsontable hls.js html2canvas hyperformula idb-keyval inputmask interactjs "
+        "intersection-observer ion-rangeslider izitoast jarallax jdenticon jodit jointjs jqtree jquery-color jquery-confirm "
+        "jquery-datetimepicker jquery-i18next jquery-knob jquery-lazyload jquery-match-height jquery-minicolors jquery-slimscroll "
+        "jquery-sparkline jquery-timepicker jquery-touchswipe jquery-ui-touch-punch jquery.easing jquery.fancytree jquery.nicescroll "
+        "jquery.payment jquery.repeater jquery.scrollto jquery.terminal js-cookie js-yaml json-patch jsoneditor jspdf jsplumb "
+        "jspreadsheet-ce jsqr jsrender jsrsasign jsuri konva lazysizes libsodium-wrappers lightgallery linkifyjs list.js localforage "
+        "locomotive-scroll loglevel lottie-web luxon lz-string marked-highlight matter-js medium-editor metismenu micromodal mixitup "
+        "mobx multiple-select muuri nanoid nestable2 nice-select2 noty notyf nouislider openpgp overlayscrollbars p5 packery pako "
+        "papaparse perfect-scrollbar phaser picturefill pixi.js plyr pouchdb protobufjs pwstrength-bootstrap quill-delta rangy "
+        "react-is redux rellax rsvp sceditor screenfull seedrandom shaka-player shufflejs signature_pad simplebar simplemde "
+        "spectrum-colorpicker squire-rte sticky-kit stupid-table-plugin superagent swagger-client swfobject tablesort tablesorter "
+        "tabulator-tables text-encoding tinycolor2 tom-select topbar trix turndown tweetnacl typed.js ua-parser-js unorm uplot "
+        "vanilla-tilt venobox videojs-ogvjs viewerjs vis-data vis-timeline vivagraphjs vuetify wavesurfer.js waypoints "
+        "web-streams-polyfill webcomponents.js whatwg-fetch x-editable xlsx zxcvbn"
     ).split()},
     "jquery ui": "jquery-ui", "jquery.ui": "jquery-ui", "jquery migrate": "jquery-migrate", "jquery.migrate": "jquery-migrate",
     "jquery mobile": "jquery-mobile", "jquery.mobile": "jquery-mobile", "jquery validation plugin": "jquery-validation",
@@ -127,10 +148,24 @@ _COPIED = {
     "pym": "pym.js", "jquery.blockui": "block-ui", "jquery blockui plugin": "block-ui", "jquery.cookie": "jquery.cookie",
     "jquery cookie plugin": "jquery.cookie", "parsley": "parsleyjs", "parsley.js": "parsleyjs", "vis": "vis", "video-js": "video.js",
     "videojs": "video.js", "dot": "dot", "doT": "dot",
+    "jquery ui touch punch": "jquery-ui-touch-punch", "filepondpluginfilevalidatesize": "filepond-plugin-file-validate-size",
+    "filepondpluginfilevalidatetype": "filepond-plugin-file-validate-type", "filepondplugingetfile": "filepond-plugin-get-file",
+    "bootstrap touchspin": "bootstrap-touchspin", "globalize runtime": "globalize", "cldr javascript library": "cldrjs", "jquery color": "jquery-color",
+    "chartjs-plugin-annotation.js": "chartjs-plugin-annotation", "tom select": "tom-select", "js.cookie": "js-cookie", "tinycolor": "tinycolor2",
+    "uaparser.js": "ua-parser-js", "ua-parser": "ua-parser-js", "linkify": "linkifyjs", "jquery fancytree plugin": "jquery.fancytree", "fancytree": "jquery.fancytree",
+    "touchswipe": "jquery-touchswipe", "pickr": "@simonwep/pickr", "jquery password strength plugin for twitter bootstrap": "pwstrength-bootstrap", "datepicker for bootstrap": "bootstrap-datepicker",
+    "jquery file upload plugin": "blueimp-file-upload", "axe": "axe-core", "jquery.sparkline": "jquery-sparkline", "signature pad": "signature_pad",
+    "anchorjs": "anchor-js", "docsearch": "docsearch.js", "vis-graph2d": "vis-timeline", "chartist.js": "chartist", "jquery.lazyload": "jquery-lazyload",
+    "jquery confirm": "jquery-confirm", "jquery slimscroll": "jquery-slimscroll", "jquery.slimscroll": "jquery-slimscroll", "filesaver.js": "file-saver",
+    "filesaver": "file-saver", "ion.rangeslider": "ion-rangeslider", "immutable.js": "immutable", "fabric.js": "fabric", "paper.js": "paper", "p5.js": "p5",
+    "pixi": "pixi.js", "babylon.js": "babylonjs", "dash": "dashjs", "tabulator": "tabulator-tables", "sheetjs": "xlsx", "jsuri": "jsuri", "chroma.js": "chroma-js",
+    "wavesurfer": "wavesurfer.js", "lottie": "lottie-web", "typed": "typed.js", "choices": "choices.js", "nestable": "nestable2", "popper": "popper.js",
+    "jquery timepicker": "jquery-timepicker", "spectrum colorpicker": "spectrum-colorpicker", "trix": "trix", "readability": "@mozilla/readability",
 }  # fmt: skip
 #: Too common a word to be the library whenever a file or folder has it.
 _WORDS = {"async", "q", "dot", "forge", "ace", "chart", "anime", "turbo", "pace", "wow", "require", "video", "pdf", "vis", "c3",
-          "highlight", "isotope", "velocity", "slick", "chosen", "respond", "spin", "sortable", "prototype"}  # fmt: skip
+          "highlight", "isotope", "velocity", "slick", "chosen", "respond", "spin", "sortable", "prototype", "axe", "dash", "typed", "choices", "lottie",
+          "linkify", "readability", "topbar", "globalize", "promise", "viewerjs", "notyf", "noty", "waypoints", "packery", "gridstack", "redux", "tinycolor"}  # fmt: skip
 _NAMES = "|".join(re.escape(n) for n in sorted(_COPIED, key=len, reverse=True))
 #: The first comment of a file: "jQuery v3.5.1", "Chart.js v2.9.4", "DataTables 1.10.20", "moment.js … version : 2.17.1".
 _BANNER = re.compile(
@@ -143,14 +178,47 @@ _BANNER = re.compile(
 #: "@popperjs/core v2.11.8", of publishers whose packages are all public.
 _SCOPED = re.compile(
     r"(@(?:popperjs|floating-ui|vimeo|hotwired|fortawesome|kurkle|tabler|ckeditor|fancyapps|splidejs|fullcalendar|material|babel|"
-    r"tensorflow|googlemaps|stripe|sentry|microsoft|azure|algolia|docsearch|alpinejs|tiptap|lottiefiles|zxing|shoelace-style)/[\w.-]+)[ @]+v?(\d+\.\d+\.\d+(?:-[\w.]+)?)"
+    r"tensorflow|xterm|googlemaps|stripe|sentry|microsoft|azure|algolia|docsearch|alpinejs|tiptap|lottiefiles|zxing|shoelace-style)/[\w.-]+)[ @]+v?(\d+\.\d+\.\d+(?:-[\w.]+)?)"
 )
+#: "bootstrap-table - An extended table … * @version v1.18.3": the version on a line of its own, below what the library is.
+_BELOW = re.compile(rf"^[*!/\s]*(?:@(?:fileoverview|preserve|license|overview|name|file)\s+)?({_NAMES})(?:\.js)?(?=[ \t\r]*(?:$|\n|[,:|]|and\b)|[ \t]+-)"
+                    r"(?:[^\n]*\n){1,16}?[ \t*]*@?version\s*:?\s*v?(\d+\.\d+(?:\.\d+)?(?:-(?:alpha|beta|rc)[\w.]*)?)(?![\w.]*\d)", re.I)  # fmt: skip
+#: "Bootstrap: modal.js v3.4.1" above each plugin of Bootstrap.
+_OF_BOOTSTRAP = re.compile(r"^[/*=\s]*(Bootstrap): [\w-]+\.js v(\d+\.\d+\.\d+)")
+#: What esm.sh writes above the files it makes, and importmap-rails above those of jspm.io.
+_OF_ESM = re.compile(r"\besm\.sh - (?:esbuild bundle\()?((?:@[\w.-]+/)?[\w.-]+)@(\d+\.\d+\.\d+(?:-[\w.]+)?)|^// ((?:@[\w.-]+/)?[\w.-]+)@(\d+\.\d+\.\d+(?:-[\w.]+)?) downloaded from https://")
+#: "/*! @license DOMPurify 3.2.4 | (c) Cure53", "/** @license React v16.14.0" and "This file bundles the code of DOMPurify", anywhere in a script.
+_INSIDE = re.compile(r"/\*[*!]*\s*(?:@license\s+|\*\s*This file bundles the code of\s*\*\s*)?(DOMPurify|Hammer\.JS|React|jQuery|Sizzle|Popper|core-js|Lodash|highlight\.js|Vue\.js|marked)"
+                     r" v?(\d+\.\d+\.\d+)\b(?:\s*\*\s*(react-dom|react-is|scheduler|react-jsx-runtime|react-reconciler)\b)?(?!\s*(?:or|and|\+|to)\b)")  # fmt: skip
+_LODASH = re.compile(rb"var VERSION = '(\d+\.\d+\.\d+)'")
+#: "jsUri v1.1.1 | https://github.com/derek-watson/jsUri", "https://github.com/leeoniya/uPlot (v1.6.32)": a library not in the list, by where it is from.
+_GITHUB = re.compile(r"https?://(?:www\.)?github\.com/([\w.-]+/[\w.-]*[\w-])")
+#: Parts of a library that are numbered on their own.
+_PART = re.compile(r"(?i)jquery (?:file upload|iframe transport)|\bmodule for\b")
+_STATED = re.compile(r"(?:\bversion\s*:?\s*|[\w.)] v?|\bv|- |\()(\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)[\w.]*)?)(?![\w.]*\d|\s*(?:kb|px|%))", re.I)
+#: What jsDelivr writes above the files it makes: "Original file: /npm/css-tree@3.2.1/dist/csstree.esm.js".
+_OF_JSDELIVR = re.compile(r"Original files?:\s*(?:\*?\s*-\s*)?/(npm|gh)/((?:@?[\w.-]+/)?[\w.-]+?)@v?(\d[\w.+-]*)/")
+#: "/*! https://mths.be/punycode v1.3.2 by @mathias */"
+_MATHS = re.compile(r"https?://mths\.be/(punycode|he|cssesc|jsesc|base64|utf8js|regenerate) v(\d+\.\d+\.\d+)")
+#: What a library that does not say so in its first lines calls its version: ``const VERSION = "3.4.4"``, ``exports.version = "1.43.3"``.
+_CONSTANT = re.compile(rb'\b(?:VERSION|version|pdfjsVersion)\s*=\s*["\']?(\d+\.\d+\.\d+)["\']?(?=[\s;,)])')
+#: Libraries that say so and are made of nothing else, the version of which could be the one found.
+_ON_THEIR_OWN = frozenset(
+    "ace alpine angular axios backbone bootstrap clipboard codemirror d3 datatables dayjs echarts ember hammer handlebars highlight htmx jquery "
+    "jquery.datatables knockout leaflet lodash lunr luxon marked moment pdf preact purify react select2 showdown underscore vue".split()
+)
+_ENDINGS = re.compile(r"(?i)(?:[-_.](?:min|slim|pack|bundle|packed|prod|umd|global|all|full|esm|module|noconflict|legacy))+$")
+_CODEMIRROR = re.compile(rb'CodeMirror\.version ?= ?"(\d+\.\d+\.\d+)"')
+#: Folders of libraries. A README beside a script in one says where that is from.
+_LIBRARIES = re.compile(r"(?i)libs?|libraries|vendor(?:ed|s)?|third[_-]?party|3rd[_-]?party?|external|contrib")
+_README = re.compile(r"(?i)readme(?:\.\w+)?")
+_AT_COMMIT = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/(?:blob|raw|tree)/([0-9a-f]{40})/\S+\.js\b")
 _D3 = re.compile(r"https?://(?:www\.)?(d3)js\.org/?(?: Version)? v?(\d+\.\d+\.\d+)")
 _MOMENT = re.compile(r"//! (moment)\.js\s*\n//! version : ([\d.]+)")
 _FILE = re.compile(rf"(?:.*/)?({_NAMES})[-_.@]v?(\d+\.\d+(?:\.\d+)?(?:-(?:alpha|beta|rc)[\w.]*)?)"
                    r"(?:[-_.](?:min|slim|pack|bundle|packed|custom|prod|umd|global|all|full))*(?:\.js|/.*\.js)$", re.I)  # fmt: skip
 _OTHER_FOLDERS = re.compile(
-    r"(?i)\..*|node_modules|venv|target|bin|obj|site-packages|docs?|documentation|(?:.*[_.-])?tests?(?:data)?|tests?[_-].*|"
+    r"(?i)\..*|node_modules|venv|target|bin|obj|site-packages|docs?|documentation|(?:.*[_.-]|s3|unit|api|system|integration|functional|regression)?tests?(?:data)?|tests?[_-].*|"
     r"flow-typed|__tests__|specs?|e2e|(?:__)?fixtures?(?:__)?|snapshots?|(?:.*[_-])?examples?|samples?|demos?|benchmarks?|fuzz|pods|_freeze"
 )
 _MAX_SCRIPTS = 20_000
@@ -188,10 +256,13 @@ def bundled(root: Path, locked: dict[str, set[str]]) -> Listing | None:
             seen += 1
             if seen > _MAX_SCRIPTS or read > _MAX_BUNDLES:
                 return found.finish() if found.components else None
-            if path.is_symlink() or (size := path.stat().st_size) > _MAX_BUNDLE:
+            try:
+                if path.is_symlink() or (size := path.stat().st_size) > _MAX_BUNDLE:
+                    continue
+                text = path.read_bytes().decode(errors="replace")
+            except OSError:
                 continue
             read += size
-            text = path.read_bytes().decode(errors="replace")
             for package, version in _bundled_in(text, locked):
                 component = found.package("npm", package, version, direct=True)
                 if component is not None:
@@ -220,6 +291,7 @@ def copied(root: Path) -> Listing | None:
     """Well-known libraries whose file is in the project, by the version in its first lines or in its name."""
     found = Listing("Copied JavaScript", root)
     seen = 0
+    noted: set[Path] = set()
     for directory, folders, names in os.walk(root):
         here = Path(directory)
         below = here.relative_to(root)
@@ -233,30 +305,124 @@ def copied(root: Path) -> Listing | None:
             path = here / name
             if path.is_symlink():
                 continue
+            if (kind := _from_jsdelivr(path)) is not None:
+                source = found.package(*kind, direct=True)
+                if source is not None:
+                    source.properties.setdefault("sbombox:component:source", path.relative_to(root).as_posix())
+                continue
+            inside = _inside(path)
+            for other in inside:
+                component = found.package("npm", *other, direct=True)
+                if component is not None:
+                    component.properties.setdefault("sbombox:component:source", path.relative_to(root).as_posix())
             library = _library(path, (Path(*below.parts[-2:]) / name).as_posix())
+            if library is None and not inside and any(_LIBRARIES.fullmatch(p) for p in below.parts):
+                stated = _by_its_address(path)
+                if stated is not None and (component := found.repository(f"https://github.com/{stated[0]}", stated[1], direct=True)) is not None:
+                    component.properties.setdefault("sbombox:component:source", path.relative_to(root).as_posix())
+                    noted.add(here)
             if library is not None:
                 component = found.package("npm", *library, direct=True)
                 if component is not None:
                     component.properties.setdefault("sbombox:component:source", path.relative_to(root).as_posix())
+                noted.add(here)
+        if len(below.parts) >= 2 and here not in noted and _LIBRARIES.fullmatch(below.parts[-2]) and any(n.endswith(".js") for n in names):
+            for component in _told_by_readme(found, here, names):
+                component.properties.setdefault("sbombox:component:source", here.relative_to(root).as_posix())
     return found.finish() if found.components else None
 
 
-def _library(path: Path, place: str) -> tuple[str, str] | None:
+def _start(path: Path, size: int = 1200) -> str:
     try:
         with path.open("rb") as file:
-            start = file.read(1200).decode(errors="replace")
+            return file.read(size).decode(errors="replace")
     except OSError:
+        return ""
+
+
+def _inside(path: Path) -> list[tuple[str, str]]:
+    """Libraries that a script was made with, by the licence comments that its maker had to keep."""
+    try:
+        text = path.read_bytes().decode(errors="replace") if path.stat().st_size <= _MAX_BUNDLE else ""
+    except OSError:
+        return []
+    found: dict[tuple[str, str], None] = {}
+    for name, version, part in _INSIDE.findall(text) if "/*" in text else ():
+        if name == "React":
+            if version.startswith("0.") and part != "scheduler":
+                continue
+            found["react" if part == "react-jsx-runtime" else part or "react", version] = None
+        elif name != "Sizzle":
+            found[_on_npm(name, version)] = None
+    return list(found)
+
+
+def _by_its_address(path: Path) -> tuple[str, str] | None:
+    """The one repository on GitHub that the first comment of a script names, and the version in it."""
+    start = _start(path)
+    if not start.lstrip("\ufeff \r\n;").startswith(("/*", "//")):
         return None
+    comment = (start.split("*/")[0] if "/*" in start[:40] else "\n".join(start.splitlines()[:6]))[:500]
+    if _PART.search(comment):
+        return None
+    repositories = {m.lower().removesuffix(".git") for m in _GITHUB.findall(comment)}
+    versions = set(_STATED.findall(_GITHUB.sub("", comment)))
+    return (repositories.pop(), versions.pop()) if len(repositories) == len(versions) == 1 else None
+
+
+def _from_jsdelivr(path: Path) -> tuple[str, str, str] | None:
+    if m := _OF_ESM.search(_start(path)):
+        return "npm", m[1] or m[3], m[2] or m[4]
+    m = _OF_JSDELIVR.search(_start(path))
+    return ("npm" if m[1] == "npm" else "github", m[2], m[3]) if m else None
+
+
+def _told_by_readme(found: Listing, folder: Path, names: list[str]) -> list[Component]:
+    """The library in ``folder``, when its README has the one address the script was taken from."""
+    text = "\n".join(_start(folder / n, 20_000) for n in names if _README.fullmatch(n) and not (folder / n).is_symlink())
+    scripts = {n for n in names if n.endswith(".js")}
+    packages = {(name, version) for line in text.splitlines() if any(s in line for s in scripts) for name, version in on_cdn(line)}
+    if len(packages) == 1:
+        component = found.package("npm", *packages.pop(), direct=True)
+    elif len(commits := {m for line in text.splitlines() if any(s in line for s in scripts) for m in _AT_COMMIT.findall(line)}) == 1:
+        repository, commit = commits.pop()
+        component = found.repository(f"https://github.com/{repository}", commit, direct=True)
+    else:
+        return []
+    return [component] if component is not None else []
+
+
+def _library(path: Path, place: str) -> tuple[str, str] | None:
+    start = _start(path)
+    if start.startswith("// CodeMirror, copyright") and path.name == "codemirror.js":  # its version is near the end
+        stated = _CODEMIRROR.search(path.read_bytes()[:4_000_000])
+        return ("codemirror", stated[1].decode()) if stated else None
     if start.lstrip("\ufeff \r\n;").startswith(("/*", "//")):
         comment = start.split("*/")[0] if "/*" in start[:40] else "\n".join(start.splitlines()[:6])
+        if m := _MATHS.search(comment[:300]):
+            return {"base64": "base-64", "utf8js": "utf8"}.get(m[1], m[1]), m[2]
         if m := _SCOPED.search(comment[:300]):
             return m[1], m[2]
-        if m := _D3.search(comment[:200]) or _MOMENT.search(start) or _BANNER.search(comment[:600]):
+        if "Lodash <https://lodash.com/>" in comment and (stated := _LODASH.search(path.read_bytes()[:2_000_000])):
+            return "lodash", stated[1].decode()
+        if m := _OF_BOOTSTRAP.search(comment) or _D3.search(comment[:200]) or _MOMENT.search(start) or _BANNER.search(comment[:600]) or _BELOW.search(comment[:1100]):
             return _on_npm(m[1], m[2])
     m = _FILE.fullmatch(place)
     if m and m[1].lower() not in _WORDS:
         return _on_npm(m[1], m[2])
-    return None
+    return _by_constant(path)
+
+
+def _by_constant(path: Path) -> tuple[str, str] | None:
+    """A library named as its file is, which has one version in its code."""
+    name = _ENDINGS.sub("", path.name.removesuffix(".js")).lower()
+    if name not in _ON_THEIR_OWN or name in _WORDS and path.parent.name.lower() not in (name, f"{name}js") and path.parent.parent.name.lower() != f"{name}js":
+        return None
+    try:
+        versions = set(_CONSTANT.findall(path.read_bytes())) if path.stat().st_size <= 6_000_000 else set()
+    except OSError:
+        return None
+    return _on_npm(name, versions.pop().decode()) if len(versions) == 1 else None
 
 
 def _on_npm(name: str, version: str) -> tuple[str, str]:

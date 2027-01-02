@@ -20,11 +20,15 @@ from sbombox_core.fix import run_rules
 from sbombox_core.model.component import Component
 from sbombox_core.model.results import FixChange
 from sbombox_core.model.sbom import Sbom, SbomFormat
-from sbombox_core.util.licenses import normalize_license_expression
+from sbombox_core.util.licenses import NO_LICENSE_TEXT, OWN_REFERENCE, normalize_license_expression
 
 __all__ = ["FixedDocument", "fix_document"]
 
 _NO_LICENSE = {"", "NOASSERTION", "NONE"}
+#: The fields of SPDX packages, files and snippets that name licences.
+_LICENSE_FIELDS = (
+    "licenseConcluded", "licenseDeclared", "licenseInfoFromFiles", "licenseInfoInFiles", "licenseInfoInSnippets",
+)  # fmt: skip
 
 
 @dataclass
@@ -265,7 +269,23 @@ class _SpdxEdit:
             described = [refs.get(ref, ref) for ref in document["documentDescribes"]]
             document["documentDescribes"] = list(dict.fromkeys(described))
 
+    def _define_references(self) -> None:
+        """SPDX requires a definition of each ``LicenseRef`` that is used."""
+        document = self.document
+        entries = [e for kind in ("packages", "files", "snippets") for e in document.get(kind) or []]
+        fields = [e.get(name) for e in entries if isinstance(e, dict) for name in _LICENSE_FIELDS]
+        used = [r for value in fields for r in OWN_REFERENCE.findall(json.dumps(value)) if r.startswith("LicenseRef-")]
+        known = document.get("hasExtractedLicensingInfos") or []
+        missing = dict.fromkeys(used)
+        for entry in known:
+            missing.pop(entry.get("licenseId") if isinstance(entry, dict) else None, None)
+        if missing:
+            added = [{"licenseId": r, "name": "NOASSERTION", "extractedText": NO_LICENSE_TEXT} for r in missing]
+            document["hasExtractedLicensingInfos"] = [*known, *added]
+            self.notes.append(f"Added the missing definitions of {', '.join(missing)}, without a licence text.")
+
     def mark_changed(self) -> None:
+        self._define_references()
         # SPDX: a changed document needs a namespace of its own.
         namespace = self.document.get("documentNamespace")
         if isinstance(namespace, str) and namespace:

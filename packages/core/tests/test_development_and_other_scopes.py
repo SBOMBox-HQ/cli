@@ -58,7 +58,8 @@ def test_what_only_tests_need_is_listed_as_excluded_with_include_dev(tmp_path: P
     _write(tmp_path, {name: text})
     found = _with_dev(tmp_path, "maven")
     assert found["pkg:maven/g/a@1"] == "required"
-    assert found["pkg:maven/g/junit@1"] == "excluded"
+    # Of two entries for one package in a pom.xml, Maven takes the last.
+    assert found[f"pkg:maven/g/junit@{2 if name == 'pom.xml' else 1}"] == "excluded"
     sbom, _, _ = _resolve(tmp_path, {})
     assert not [c for c in sbom.components if c.name == "junit"]
 
@@ -257,22 +258,42 @@ slider:
 
 
 def test_yarn_workspace_members_have_their_own_version(tmp_path: Path) -> None:
+    needs = '  dependencies:\n    "@demo/b": "workspace:^"\n    ms: "npm:^2.0.0"\n    left-pad: "npm:^1.0.0"\n'
     lock = "__metadata:\n  version: 8\n\n" + "\n".join(
-        f'"{name}@workspace:{place}":\n  version: 0.0.0-use.local\n  resolution: "{name}@workspace:{place}"\n'
+        f'"{name}@workspace:^, {name}@workspace:{place}":\n  version: 0.0.0-use.local\n  resolution: "{name}@workspace:{place}"\n{needs if name == "@demo/a" else ""}'
         for name, place in (("demo", "."), ("@demo/a", "packages/a"), ("@demo/b", "packages/b"))
     )
+    lock += "".join(f'\n"{n}@npm:^{v[0]}.0.0":\n  version: {v}\n  resolution: "{n}@npm:{v}"\n' for n, v in (("ms", "2.1.3"), ("left-pad", "1.3.0"), ("@demo/b", "0.9.0")))
     _write(tmp_path, {
         "yarn.lock": lock, "package.json": json.dumps({"name": "demo", "version": "3.0.0", "workspaces": ["packages/*"]}),
-        "packages/a/package.json": json.dumps({"name": "@demo/a", "version": "1.2.0"}),
-        "packages/b/package.json": json.dumps({"name": "@demo/b", "private": True}),
+        "packages/a/package.json": json.dumps({"name": "@demo/a", "version": "1.2.0", "dependencies": {"@demo/b": "workspace:^", "ms": "^2.0.0"},
+                                               "devDependencies": {"left-pad": "^1.0.0"}}),
+        "packages/b/package.json": json.dumps({"name": "@demo/b", "private": True, "dependencies": {"left-pad": "^1.0.0"}}),
     })  # fmt: skip
     purls = [f"pkg:npm/{name}@0.0.0-use.local" for name in ("demo", "%40demo/a", "%40demo/b")]
-    sbom = _sbom(purls, found_in=dict.fromkeys(purls, "/yarn.lock"), links={purls[0]: purls[1:2], purls[1]: purls[2:]})
-    complete_sbom(sbom, tmp_path, ["npm"])
-    assert {c.purl: c.version for c in sbom.components} == {"pkg:npm/%40demo/a@1.2.0": "1.2.0", "pkg:npm/%40demo/b": None}
-    graph = {d.ref: d.depends_on for d in sbom.dependencies}
-    assert graph[sbom.metadata.component.bom_ref] == ["pkg:npm/%40demo/a@1.2.0"]
-    assert graph["pkg:npm/%40demo/a@1.2.0"] == ["pkg:npm/%40demo/b"]
+    a, b, ms, pad = "pkg:npm/%40demo/a@1.2.0", "pkg:npm/%40demo/b", "pkg:npm/ms@2.1.3", "pkg:npm/left-pad@1.3.0"
+    # Syft lists other members, with other links, in each run.
+    for listed, links in ((purls, {purls[0]: purls[1:2], purls[1]: [purls[2], pad]}), (purls, {}), (purls[:2], {purls[1]: [ms, pad]})):
+        found = [*listed, ms, pad]
+        sbom = _sbom(found, found_in=dict.fromkeys(found, "/yarn.lock"), links=links)
+        complete_sbom(sbom, tmp_path, ["npm"])
+        assert {c.purl: c.version for c in sbom.components} == {a: "1.2.0", b: None, ms: "2.1.3", pad: "1.3.0"}
+        graph = {d.ref: sorted(d.depends_on) for d in sbom.dependencies}
+        assert (graph[a], graph[b]) == ([b, ms], [pad])
+        assert not links.get(purls[0]) or a in graph[sbom.metadata.component.bom_ref]
+
+
+def test_the_links_of_a_package_in_two_yarn_locks_are_those_of_both(tmp_path: Path) -> None:
+    def lock(version: str) -> str:
+        return f'# yarn lockfile v1\n\nproxy@^1.0.0:\n  version "1.0.0"\n  dependencies:\n    follow "^1.0.0"\n\nfollow@^1.0.0:\n  version "{version}"\n'
+
+    manifest = json.dumps({"name": "demo", "dependencies": {"proxy": "^1.0.0"}})
+    _write(tmp_path, {"yarn.lock": lock("1.1.0"), "package.json": manifest, "site/yarn.lock": lock("1.2.0"), "site/package.json": manifest})
+    proxy, one, two = (f"pkg:npm/{p}" for p in ("proxy@1.0.0", "follow@1.1.0", "follow@1.2.0"))
+    for named in ("/yarn.lock", "/site/yarn.lock"):  # Syft names either or both
+        sbom = _sbom([proxy, one, two], found_in={proxy: named, one: "/yarn.lock", two: "/site/yarn.lock"}, links={})
+        complete_sbom(sbom, tmp_path, ["npm"])
+        assert sorted({d.ref: d.depends_on for d in sbom.dependencies}[proxy]) == [one, two]
 
 
 def test_yarn_catalogs(tmp_path: Path) -> None:
@@ -284,3 +305,13 @@ def test_yarn_catalogs(tmp_path: Path) -> None:
         _write(tmp_path, {"yarn.lock": lock, ".yarnrc.yml": settings, "package.json": json.dumps({"name": "demo", "dependencies": {"react": selector}})})
         read = LOCKFILES["yarn.lock"](tmp_path)
         assert read.graph and [p.version for p in read.shipped] == [version]
+
+
+def test_a_go_module_used_itself_and_in_place_of_another(tmp_path: Path) -> None:
+    _write(tmp_path, {"go.mod": "module acme.test/app\n\nrequire (\n\tgithub.com/b/fork v1.1.0\n\tgithub.com/a/first v1.0.0\n\tgithub.com/a/same v1.0.0\n)\n\n"
+                      "replace (\n\tgithub.com/a/first => github.com/b/fork v1.0.0\n\tgithub.com/a/same => github.com/a/same v1.5.0\n)\n"})  # fmt: skip
+    sbom = _sbom(["pkg:golang/github.com/b/fork@v1.0.0", "pkg:golang/github.com/a/same@v1.5.0"])  # what Syft says
+    complete_sbom(sbom, tmp_path, ["golang"], registry=False)
+    assert sorted(c.purl for c in sbom.components if (c.purl or "").startswith("pkg:golang/")) == [
+        "pkg:golang/github.com/a/same@v1.5.0", "pkg:golang/github.com/b/fork@v1.0.0", "pkg:golang/github.com/b/fork@v1.1.0",
+    ]  # fmt: skip

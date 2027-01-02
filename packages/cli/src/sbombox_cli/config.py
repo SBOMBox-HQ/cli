@@ -288,6 +288,21 @@ def stated_licenses(*directories: Path) -> Dict[str, str]:
     return found
 
 
+def states_no_dependencies(*directories: Path) -> bool:
+    """Whether the user says there are none: ``no_dependencies`` in the nearest ``.sbombox.yml`` that has it."""
+    for path in dict.fromkeys(p / _CONFIG_FILENAME for d in directories for p in _up_to_repository(d.resolve())):
+        try:
+            value = _load_yaml(path).get("no_dependencies")
+        except (YAMLError, OSError, UnicodeDecodeError) as exc:
+            raise ConfigError(f"{path} could not be read: {exc}") from exc
+        if value is None:
+            continue
+        if not isinstance(value, bool):
+            raise ConfigError(f"no_dependencies in {path} must be true or false.")
+        return value
+    return False
+
+
 def document_info(*directories: Path) -> DocumentInfo:
     """What to write in an SBOM about the SBOM: its author, the software's supplier and the file's licence.
 

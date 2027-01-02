@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 app = typer.Typer(help="Authentication commands.")
 console = Console()
@@ -21,7 +22,7 @@ def login() -> None:
     except typer.Exit:
         raise
     except Exception as exc:
-        console.print(f"[red]Login failed:[/red] {exc}")
+        console.print(f"[red]Login failed:[/red] {escape(str(exc))}")
         raise typer.Exit(code=5) from exc
     console.print(f"[green]Login successful[/green] ({config.api_url}).")
 
@@ -54,7 +55,7 @@ def whoami() -> None:
         with ApiClient(config) as client:
             info = client.whoami()
     except Exception as exc:
-        console.print(f"[red]Error:[/red] {exc}")
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
         raise typer.Exit(code=getattr(exc, "exit_code", 3)) from exc
     console.print(f"Logged in as: [bold]{info.get('email', 'unknown')}[/bold]")
 

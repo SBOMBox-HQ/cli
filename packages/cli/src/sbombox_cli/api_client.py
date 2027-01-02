@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 import httpx
 
@@ -222,6 +222,11 @@ class ApiClient:
                 raise ApiError(_problem_detail(exc.response) or "This CLI version is no longer supported. "
                                "Run `sbombox upgrade`.", exit_code=EXIT_UPGRADE) from exc
             detail = _problem_detail(exc.response)
+            if status == 401 and not self._config.token:
+                from sbombox_cli.commands.login import not_logged_in_hint
+
+                raise ApiError(f"Not logged in to {self._config.api_url}. {not_logged_in_hint()}",
+                               exit_code=EXIT_AUTH) from exc
             if status in (401, 403):
                 message = "Authentication failed" + (f": {detail}" if detail else f": {exc}")
                 raise ApiError(message, exit_code=EXIT_AUTH) from exc
@@ -283,12 +288,18 @@ class ApiClient:
             return identifier
         except ValueError:
             pass
-        matches = [
-            project
-            for project in self.list_projects(limit=100)
-            if project.get("slug") == identifier
-            or f"{project.get('organization')}/{project.get('slug')}" == identifier
-        ]
+        try:
+            matches = self._request("GET", "/v1/projects/lookup/", params={"project": identifier}).get("results") or []
+        except ApiError as exc:
+            if "API error 404" not in str(exc):
+                raise
+            # A server from before 0.1.6: look through every project instead.
+            matches = [
+                project
+                for project in self.list_projects()
+                if project.get("slug") == identifier
+                or f"{project.get('organization')}/{project.get('slug')}" == identifier
+            ]
         if len(matches) != 1:
             raise ApiError(
                 f"Project '{identifier}' was not found or is ambiguous; use org/project or a UUID.",
@@ -381,18 +392,28 @@ class ApiClient:
         """Retrieve project metadata."""
         return self._request("GET", f"/v1/projects/{project_id}/")
 
-    def list_projects(self, *, limit: int = 50) -> List[Dict[str, Any]]:
-        """List projects across every organization visible to the token."""
-        orgs = self._request("GET", "/v1/orgs/")
-        projects: List[Dict[str, Any]] = []
-        for org in orgs.get("results") or []:
-            data = self._request(
-                "GET", f"/v1/orgs/{org['slug']}/projects/", params={"limit": limit}
-            )
-            projects.extend(data.get("results") or [])
-            if len(projects) >= limit:
-                break
-        return projects[:limit]
+    def list_projects(self) -> List[Dict[str, Any]]:
+        """List every project in every organization visible to the token."""
+        return [
+            project
+            for org in self._pages("/v1/orgs/")
+            for project in self._pages(f"/v1/orgs/{org['slug']}/projects/")
+        ]
+
+    def _pages(self, path: str) -> Iterator[Dict[str, Any]]:
+        """Every row of a list, page after page."""
+        params = {"limit": "100"}
+        seen: set[str] = set()
+        while True:
+            data = self._request("GET", path, params=params)
+            yield from (data.get("results") if isinstance(data, dict) else data) or []
+            following = data.get("next") if isinstance(data, dict) else None
+            # Only the cursor is used, so a link to another host leads nowhere.
+            cursor = httpx.URL(str(following)).params.get("cursor") if following else None
+            if not cursor or cursor in seen:
+                return
+            seen.add(cursor)
+            params = {"limit": "100", "cursor": cursor}
 
     def latest_sbom(self, project_id: str) -> Dict[str, Any]:
         """Return the most recent SBOM for a project, or an empty dict."""

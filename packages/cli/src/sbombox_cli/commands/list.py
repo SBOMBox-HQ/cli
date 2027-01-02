@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 app = typer.Typer(help="List SBOM components.")
@@ -49,9 +50,9 @@ def list_components(
         from sbombox_core import load
         sbom = load(sbom_path.read_bytes())
     except Exception as exc:
-        console.print(f"[red]Failed to load SBOM:[/red] {exc}")
+        console.print(f"[red]Failed to load SBOM:[/red] {escape(str(exc))}")
         raise typer.Exit(code=4)
-    components = sbom.components
+    components = list(sbom.walk_components())
     if missing:
         components = [c for c in components if not _MISSING[missing](c)]
     table = Table(title=f"Components ({len(components)})")

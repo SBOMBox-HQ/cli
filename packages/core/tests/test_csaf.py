@@ -31,6 +31,21 @@ def test_vex_document_is_valid():
     assert by_id["GHSA-xxxx-yyyy-zzzz"]["ids"][0]["system_name"] == "GHSA"
 
 
+def test_a_statement_about_a_package_is_not_made_about_the_whole_product():
+    lib, other = "pkg:npm/lib@1.0.0", "pkg:npm/other@2.0.0"
+    doc = vex_to_csaf([
+        VexStatement(vulnerability_id="CVE-2024-1234", status="affected", products=[lib], timestamp="2026-01-01T00:00:00Z"),
+        VexStatement(vulnerability_id="CVE-2024-1234", status="not_affected", products=[other], timestamp="2026-01-02T00:00:00Z"),
+        VexStatement(vulnerability_id="CVE-2024-1234", status="fixed", products=[other], timestamp="2025-01-01T00:00:00Z"),
+    ], product=PRODUCT, publisher=PUB)  # fmt: skip
+    assert validate(doc) == []
+    [vuln] = doc["vulnerabilities"]
+    purls = {p["product_id"]: p["product_identification_helper"]["purl"] for p in doc["product_tree"]["full_product_names"]}
+    about = {r["full_product_name"]["product_id"]: purls[r["product_reference"]] for r in doc["product_tree"]["relationships"]}
+    status = {key: [about[p] for p in ids] for key, ids in vuln["product_status"].items()}
+    assert status == {"known_affected": [lib], "known_not_affected": [other]}
+
+
 def test_validator_catches_profile_violations():
     doc = vex_to_csaf(_stmts(), product=PRODUCT, publisher=PUB)
     doc["vulnerabilities"][0].pop("threats", None)
@@ -60,4 +75,6 @@ def test_security_advisory_is_valid():
     assert validate(doc) == []
     assert doc["document"]["tracking"]["version"] == "2"
     assert doc["vulnerabilities"][0]["scores"][0]["cvss_v3"]["baseScore"] == 9.8
-    assert doc["document"]["distribution"]["tlp"]["label"] == "CLEAR"
+    assert doc["document"]["distribution"]["tlp"]["label"] == "WHITE"  # CSAF 2.0 does not know CLEAR
+    doc["document"]["distribution"]["tlp"]["label"] = "CLEAR"
+    assert "CLEAR" in validate(doc)[0]

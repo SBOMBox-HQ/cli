@@ -1,14 +1,23 @@
 [project]
 name = "sbombox"
-version = "0.1.5"
+version = "0.1.6"
 description = "SBOMBox CLI - generate, score, and manage SBOMs from the command line"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
 authors = [{ name = "sia-sbombox", email = "sia@sbombox.com" }]
 maintainers = [{ name = "sia-sbombox", email = "sia@sbombox.com" }]
+keywords = ["sbom", "cyclonedx", "spdx", "vex", "software bill of materials", "supply chain security", "cyber resilience act", "compliance"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security",
+    "Topic :: Software Development :: Build Tools",
+]
 dependencies = [
-    "sbombox-core>=0.1.5,<0.2",
+    "sbombox-core>=0.1.6,<0.2",
     "typer>=0.12",
     "rich>=13.0",
     "httpx>=0.27",

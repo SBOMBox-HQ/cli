@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from sbombox_core.serialize._common import acknowledgement, new_uuid, without_empty
-from sbombox_core.util.licenses import is_valid_spdx_license
+from sbombox_core.util.licenses import is_valid_spdx_license, spdx_expression, spdx_id
 
 if TYPE_CHECKING:
     from sbombox_core.model.common import ExternalReference, LicenseChoice, Supplier
@@ -89,6 +89,10 @@ def to_cyclonedx_json(sbom: Sbom, version: str = "1.6") -> dict[str, Any]:
         doc["externalReferences"] = references
     if sbom.dependencies:
         doc["dependencies"] = [{"ref": d.ref, "dependsOn": d.depends_on} for d in sbom.dependencies]
+    root = sbom.metadata.component
+    if sbom.has_no_dependencies and root is not None and root.bom_ref:
+        doc["dependencies"] = [{"ref": root.bom_ref, "dependsOn": []}]
+        doc["compositions"] = [{"aggregate": "complete", "dependencies": [root.bom_ref]}]
     return doc
 
 
@@ -189,22 +193,24 @@ class _Writer:
         """CycloneDX takes a list of single licences, or one expression and nothing else."""
         known = acknowledgement(choices) if self.version >= "1.6" else None
         said = {"acknowledgement": known} if known in ("declared", "concluded") else {}
-        expressions = [c.expression for c in choices if c.expression]
-        if expressions and len(choices) == 1:
-            return [{"expression": expressions[0], **said}]
-        if expressions:
-            names = [c.expression or (c.license.id if c.license else None) for c in choices]
-            if all(n and is_valid_spdx_license(n) for n in names):
-                return [{"expression": " AND ".join(f"({n})" if " " in str(n) else str(n) for n in names), **said}]
+        if any(c.expression for c in choices):
+            texts = [c.expression or (c.license.id if c.license else None) or "" for c in choices]
+            spelled = [spdx_expression(t) for t in texts]
+            if len(texts) == 1 and not is_valid_spdx_license(texts[0]):
+                spelled = [texts[0]]  # may hold a licence newer than our list: leave it as it was given
+            if all(spelled):
+                parts = [f"({t})" if " " in str(t) and len(texts) > 1 else str(t) for t in spelled]
+                return [{"expression": " AND ".join(parts), **said}]
         found = []
         for choice in choices:
             licence = choice.license
             name = choice.expression or (licence.id or licence.name if licence else None)
             if not name:
                 continue
-            # The schema lists the ids it knows; a LicenseRef or an expression is a name.
-            is_id = is_valid_spdx_license(name) and " " not in name and not name.startswith(_REFS)
-            entry: dict[str, Any] = {"id" if is_id else "name": name, **said}
+            # The schema lists the ids it knows, letter for letter. Anything else is a name:
+            # "GPL" and other aliases, a LicenseRef, an expression, NOASSERTION.
+            listed = spdx_id(name, self.version)
+            entry: dict[str, Any] = {**({"id": listed} if listed else {"name": name}), **said}
             if licence and licence.text:
                 entry["text"] = {"contentType": "text/plain", "content": licence.text}
             if licence and licence.url:
@@ -222,9 +228,6 @@ class _Writer:
             found.append(without_empty({"type": kind, "url": ref.url, "comment": ref.comment,
                                         "hashes": _hashes(ref.hashes)}))  # fmt: skip
         return found
-
-
-_REFS = ("LicenseRef-", "DocumentRef-", "AdditionRef-", "NOASSERTION", "NONE")
 
 
 def organisation(value: Supplier | None) -> dict[str, Any]:

@@ -40,6 +40,7 @@ from sbombox_core.generate.lockfiles import NESTED_DEPTH, NOT_THE_PRODUCT, TEST_
 from sbombox_core.generate.python import _read_text
 from sbombox_core.generate.ranges import RANGE
 from sbombox_core.model.common import Hash
+from sbombox_core.util.substitute import substitute
 from sbombox_core.util.supplier import SOURCE_REGISTRY, fill_supplier
 
 if TYPE_CHECKING:
@@ -274,7 +275,9 @@ def read_eclipse(root: Path) -> EclipseProject | None:
         return None  # a library that is a bundle too: its build tool knows what it needs
     if not manifests and not features and not products:
         return None
-    first = next((p for _, tests, p in manifests if not tests), None) or (features[0][2] if features else None) or targets[0]
+    first = next((p for _, tests, p in manifests if not tests), None) or next((f[2] for f in features), None) or next(iter(targets), None)
+    if first is None:  # bundles that only tests use
+        return None
     project = EclipseProject(root, first)
     for headers, tests, _ in manifests:
         project.own.add(headers["bundle-symbolicname"].partition(";")[0].strip())
@@ -350,7 +353,7 @@ def _read_poms(project: EclipseProject, poms: list[Path], settings: dict[str, st
 
     def fill(text: str) -> str:
         for _ in range(8):
-            new = re.sub(r"\$\{([\w.-]+)\}", lambda m: known.get(m[1], m[0]), text)
+            new = substitute(r"\$\{([\w.-]+)\}", lambda m: known.get(m[1], m[0]), text)
             if new == text:
                 break
             text = new

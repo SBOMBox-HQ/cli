@@ -39,6 +39,7 @@ import fnmatch
 import logging
 import re
 import threading
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import partial
@@ -47,20 +48,25 @@ from typing import TYPE_CHECKING, Any
 
 from packageurl import PackageURL
 
-from sbombox_core.generate.installed import INSTALLED_TYPES, InstalledPackages, _nuspec, _pom, downloaded_versions
+from packaging.version import InvalidVersion, Version
+
+from sbombox_core.generate.development import DEVELOPMENT, development_packages, python_listings
+from sbombox_core.generate.installed import INSTALLED_TYPES, InstalledPackages, JavaCopies, _nuspec
 from sbombox_core.generate.lockfiles import (
     MAX_MANIFEST_BYTES,
     TEST_FOLDERS,
     LockedPackage,
     Lockfile,
+    _gem_version,
     _split_name,
     manifest_root,
     npm_manifests,
+    npm_members,
     package_key,
     read_lockfiles,
 )
 from sbombox_core.generate.native import is_native
-from sbombox_core.generate.python import _read_text
+from sbombox_core.generate.python import _read_text, canonical_name
 from sbombox_core.generate.ranges import RANGE
 from sbombox_core.generate.scala import JVM_BUILDS
 from sbombox_core.generate.sources import LISTED, PackageSources, ProjectFiles, purl_origins
@@ -79,6 +85,8 @@ if TYPE_CHECKING:
 
     from sbombox_core.enrich.cache import LookupCache
     from sbombox_core.enrich.client import Answer, RegistryClient
+    from sbombox_core.enrich.registries import PackageFacts
+    from sbombox_core.generate.ahead import LookupsAhead
     from sbombox_core.generate.formats.listing import Listing
     from sbombox_core.generate.java import JavaProject
     from sbombox_core.model.sbom import Sbom
@@ -87,14 +95,21 @@ __all__ = ["CompletionDetails", "complete_sbom", "state_licenses"]
 
 _log = logging.getLogger(__name__)
 
-#: Lockfiles from which generators leave out packages that ship.
 #: The version Yarn gives a workspace member.
 _USE_LOCAL = "0.0.0-use.local"
-#: Lockfiles that do not say which packages are for development only.
-UNMARKED = ("yarn.lock", "bun.lock")
-_INCOMPLETE_LOCKFILES = ("yarn.lock", "bun.lock", "go.mod")
+#: Lockfiles that SBOMBox itself follows to tell what ships: generators list development packages of some
+#: of them, leave out packages that ship from others, or cannot read a newer format.
+FOLLOWED = ("package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock")
+#: A lockfile in a hidden folder such as ``.github`` or ``.ci`` is of the tools for the project's builds and releases.
+_TOOLS = re.compile(r"/\.[^/]+/.+|(?:/.+)?/gradle/wrapper/gradle-wrapper\.jar|/.+/\.mvn/wrapper/.+")
+#: Package types of programming languages, not of images or systems.
+_LANGUAGES = {"npm", "pypi", "gem", "cargo", "composer", "golang", "hex", "maven", "nuget", "pub"}
+#: Package types whose registries know nothing of a package without its version, such as an unversioned ``gradle-wrapper.jar``.
+_ASKED_BY_VERSION = {"npm", "pypi", "gem", "cargo", "maven", "nuget"}
 _ARCHIVES = (".jar", ".war", ".ear", ".aar", ".hpi", ".dll", ".exe", ".deps.json", ".nupkg")
 _POM_READERS = 32
+#: Times a Java project is read, as every POM can name more that may be looked up.
+_MAX_READINGS = 8
 #: Component property: the file a component was read from, when no generator listed it.
 SOURCE_PROPERTY = "sbombox:component:source"
 _LOCATION = re.compile(r"syft:location:\d+:path")
@@ -128,6 +143,11 @@ class CompletionDetails:
     merged_duplicates: int = 0
     #: ``"Maven"``, ``"Gradle"`` and ``".NET"`` projects whose packages were resolved here, without the build tool.
     resolved: list[str] = field(default_factory=list)
+    #: The build tools that were asked for their packages, and for those that gave no answer, why.
+    asked: list[str] = field(default_factory=list)
+    not_asked: list[str] = field(default_factory=list)
+    #: Java packages whose own needs are not known, as nothing may be looked up and there is no copy here.
+    not_here: int = 0
     #: Of ``added``, those.
     from_build_files: int = 0
     #: ``"name version"`` of those whose version was picked from a range.
@@ -137,6 +157,8 @@ class CompletionDetails:
     without_license: list[str] = field(default_factory=list)
     #: Dependencies in its build files that could not be read, or have no version.
     unread: int = 0
+    #: SDKs of .NET projects without a lockfile that can bring packages which are not listed.
+    other_sdks: list[str] = field(default_factory=list)
     #: What the other formats that were read are for, such as ``"Julia"``, and the packages only they list.
     formats: list[str] = field(default_factory=list)
     from_formats: int = 0
@@ -164,9 +186,15 @@ class CompletionDetails:
     throttled: list[str] = field(default_factory=list)
     #: Packages asked for by a range, without a lockfile, that now have the newest version in it.
     chosen: int = 0
+    #: Purl type -> how many packages were added because those of a project without a lockfile bring them.
+    followed: dict[str, int] = field(default_factory=dict)
+    #: Ecosystems with packages whose own dependencies could not be asked for: private, from Git or without a version.
+    unfollowed: set[str] = field(default_factory=set)
     #: Hosts that did not answer every lookup, when others did.
     unreachable: list[str] = field(default_factory=list)
     slowed: list[str] = field(default_factory=list)
+    #: Hosts that limited or blocked us, whose public copy was asked instead.
+    copied: list[str] = field(default_factory=list)
 
 
 def complete_sbom(
@@ -182,6 +210,8 @@ def complete_sbom(
     sources: PackageSources | None = None,
     as_of: datetime | None = None,
     development: Sequence[Component] = (),
+    ahead: LookupsAhead | None = None,
+    meanwhile: Callable[[], object] = lambda: None,
 ) -> CompletionDetails:
     """Complete ``sbom`` in place; see the module docstring for what is filled.
 
@@ -189,7 +219,8 @@ def complete_sbom(
     ``registry``. ``files`` and ``sources`` are read from the project if ``None``.
     Without ``facts``, registries are asked which packages there are, but not for licences, suppliers and hashes.
     A version range means the newest release ``as_of`` then. ``development`` holds packages of which those not
-    in ``sbom`` are added as not part of the software.
+    in ``sbom`` are added as not part of the software. ``ahead`` holds lookups made
+    already, and ``meanwhile`` is called once the packages are known, while others are made.
     """
     root_path = Path(project_path).resolve()
     files = files or ProjectFiles(root_path)
@@ -197,28 +228,43 @@ def complete_sbom(
     files.located = lockfiles_of_packages(sbom)
     details.dropped_files = _drop_file_components(sbom)
     details.dropped_files += _drop_local_workflows(sbom)
+    _name_npm_members(sbom, files)
+    _name_gems(sbom, files)
     details.merged_duplicates = _merge_duplicates(sbom)
     _name_after_purls(sbom)
+    _settle_members(sbom, files)
     _version_members(sbom, files)
     known = [e for e in ecosystems if e != "generic"]
     native = is_native(root_path)
     _fix_root(sbom, root_path, [*known, "c/c++"] if native else known, details)
 
+    if registry:
+        sources = sources or PackageSources(files)
+        _ask_what_dart_packages_need(files, details, client, cache, sources)
+    _name_hex_packages(sbom, files)
+    _name_swift_packages(sbom, files)
+    files.only_development = development_packages(files)
     drop_development(sbom, files, files.located)
     _add_missing(sbom, known, files, details)
     _state_commits(sbom, files)
     resolved: list[Lockfile] = []
     answers: dict[str, Answer] = {}
-    if registry:
-        sources = sources or PackageSources(files)
-        for ecosystem, resolve in (("maven", _resolve_java), ("nuget", _resolve_dotnet)):
-            if ecosystem in known or (ecosystem == "maven" and (files.named(*JVM_BUILDS) or files.eclipse)):
-                resolved += resolve(sbom, files, details, client, cache, sources, answers, as_of)
+    from sbombox_core.generate.java import ant_poms
+
+    if "maven" in known or files.named(*JVM_BUILDS) or files.eclipse or ant_poms(files.root):
+        resolved += _resolve_java(sbom, files, details, client, cache, sources if registry else None, answers, as_of)
+    if registry and sources is not None and "nuget" in known:
+        resolved += _resolve_dotnet(sbom, files, details, client, cache, sources, answers, as_of)
+
+    if "maven" in known and not any(lock.type == "maven" for lock in resolved):
+        _drop_java_tests(sbom, files)
 
     # Licences a lockfile spells in a way SPDX does not know. A registry may have
     # the SPDX id, so it is asked first.
     unclear: list[tuple[Component, LockedPackage]] = []
     locks = [*read_lockfiles(root_path, known), *resolved]
+    dart = {lock.path: lock for lock in files.locks if lock.type == "pub"}
+    locks = [dart.get(lock.path, lock) for lock in locks]
     for lock in locks:
         name = str(lock.path.relative_to(root_path))
         if name not in details.lockfiles:  # a pnpm-lock.yaml can hold two
@@ -232,11 +278,13 @@ def complete_sbom(
         details.development_left_out = _left_out(sbom, files)
     if native:
         _add_native(sbom, files, details, client if registry else None, cache, sources, registry)
+    _drop_the_project(sbom, files, details, native)
     _merge_looked_for(sbom)
     if registry:
         sources = sources or PackageSources(files)
-        _know_public_packages(sbom, sources, client, details)
+        know_public_packages(sbom, sources, client, details)
         _choose_versions(sbom, files, details, client, cache, sources, as_of)
+        _follow(sbom, files, details, client, cache, sources, as_of)
         _compare_copies(sbom, files, details, client, cache, sources)
 
     if files.located:
@@ -247,8 +295,11 @@ def complete_sbom(
 
     if registry and sources is not None:
         _name_jenkins_plugins(sbom, client, sources)
-    if registry and facts:
-        _from_registries(sbom, details, client, cache, sources or PackageSources(files), answers)
+    with ThreadPoolExecutor(1) as beside:
+        done = beside.submit(meanwhile)
+        if registry and facts:
+            _from_registries(sbom, details, client, cache, sources or PackageSources(files), answers, ahead)
+        done.result()
     for component, package in unclear:
         if _fill_from_lock(component, package):
             details.from_lockfile += 1
@@ -256,6 +307,8 @@ def complete_sbom(
         if not component.licenses:
             component.licenses = _license_choices(licenses)
 
+    _merge_same(sbom)
+    _drop_stray_links(sbom)
     for component in sbom.components:
         if component.cpe is None and _purl_type(component) == "conan":
             component.cpe = known_cpe(component.name, component.version)
@@ -293,8 +346,9 @@ def _drop_local_workflows(sbom: Sbom) -> int:
     own = {
         c.bom_ref
         for c in sbom.components
-        if c.name.startswith("./") and (c.purl is None or c.purl.startswith("pkg:github/"))
-        or (c.purl or "").startswith("pkg:github/.")
+        # "./" is the checked-out repository, "$/" the one the workflow is in.
+        if c.name.startswith(("./", "$/")) and (c.purl is None or c.purl.startswith("pkg:github/"))
+        or (c.purl or "").startswith(("pkg:github/.", "pkg:github/%24/", "pkg:github/$/"))
     }
     sbom.components = [c for c in sbom.components if c.bom_ref not in own or c.bom_ref is None]
     sbom.dependencies = [d for d in sbom.dependencies if d.ref not in own]
@@ -306,6 +360,35 @@ def _drop_local_workflows(sbom: Sbom) -> int:
     return len(own)
 
 
+def _name_gems(sbom: Sbom, files: ProjectFiles) -> None:
+    """Give gems the version RubyGems knows them by, and tell the project's own from the rest.
+
+    A ``Gemfile.lock`` has ``nokogiri (1.16.0-x86_64-linux)`` for each platform a gem is
+    built for: they are one release. A gem of which only the ``.gemspec`` was found is one the project has the code of.
+    """
+    own: set[str] = set()
+    for component in sbom.components:
+        purl = parse_purl(component.purl) if component.purl and component.purl.startswith("pkg:gem/") else None
+        if purl is None:
+            continue
+        if component.version in (None, "", "UNKNOWN"):
+            if any(p.endswith(".gemspec") for p in files.located.get(component.purl or "", ())):
+                own.add(package_key("gem", None, purl.name))
+            continue
+        bare = _gem_version(component.version or "")
+        if bare != component.version:
+            before, component.version = component.purl or "", bare
+            component.purl = purl._replace(version=bare).to_string()
+            files.located.setdefault(component.purl, set()).update(files.located.get(before, ()))
+    if own:
+        files.own_gems |= own
+        versioned = {_component_key(c, "") for c in sbom.components if c.purl and c.version not in (None, "", "UNKNOWN")}
+        sbom.components = [
+            c for c in sbom.components
+            if c.version not in (None, "", "UNKNOWN") or not (c.purl or "").startswith("pkg:gem/") or _component_key(c, "") not in own & versioned
+        ]  # fmt: skip
+
+
 def _merge_duplicates(sbom: Sbom) -> int:
     """Keep one component per purl (syft lists Conan packages once per file that names them)."""
     chosen: dict[str, Component] = {}
@@ -314,6 +397,7 @@ def _merge_duplicates(sbom: Sbom) -> int:
             best = chosen.setdefault(component.purl, component)
             if (component.bom_ref != component.purl, component.bom_ref or "") < (best.bom_ref != best.purl, best.bom_ref or ""):
                 chosen[component.purl] = component
+    located = lockfiles_of_packages(sbom)
     met: set[str] = set()
     renamed: dict[str, str] = {}
     kept: list[Component] = []
@@ -330,6 +414,12 @@ def _merge_duplicates(sbom: Sbom) -> int:
         original.hashes = original.hashes or component.hashes
         original.supplier = original.supplier or component.supplier
         original.cpe = original.cpe or component.cpe
+        if component.scope is None:  # a build tool in one place, part of the software in another
+            original.scope = None
+        original.properties = {
+            **{k: v for k, v in original.properties.items() if not _LOCATION.fullmatch(k)},
+            **{f"syft:location:{i}:path": path for i, path in enumerate(sorted(located.get(component.purl or "", ())))},
+        }
         if component.bom_ref and original.bom_ref:
             renamed[component.bom_ref] = original.bom_ref
     if len(kept) == len(sbom.components):
@@ -357,6 +447,36 @@ def _name_after_purls(sbom: Sbom) -> None:
     for component in sbom.components:
         component.bom_ref = renamed.get(component.bom_ref or "", component.bom_ref)
     _rename_refs(sbom, renamed)
+
+
+def _settle_members(sbom: Sbom, files: ProjectFiles) -> None:
+    """List every member of a Yarn workspace, as npm does for its own.
+
+    Syft leaves out those it takes for development packages. That can be wrong,
+    as applications that are bundled name what they contain there, and where
+    members need each other in a circle it is other ones in each run.
+    """
+    present = {c.purl for c in sbom.components}
+    # Other generators list no member, and then none is added.
+    seen = {path for c in sbom.components if c.version == _USE_LOCAL for path in files.located.get(c.purl or "", ())}
+    for lock in files.locks:
+        path = f"/{lock.path.relative_to(files.root).as_posix()}"
+        if lock.path.name != "yarn.lock" or path not in seen:
+            continue
+        first, *others = npm_manifests(lock.path.parent)
+        members = {m.get("name") for m in others} - {first.get("name")}
+        for package in lock.packages:
+            purl = PackageURL("npm", package.namespace or None, package.name, _USE_LOCAL).to_string()
+            if not package.local or purl in present or "/".join(filter(None, (package.namespace, package.name))) not in members:
+                continue
+            present.add(purl)
+            sbom.components.append(
+                Component(
+                    type=ComponentType.LIBRARY, name=package.name, group=package.namespace or None, version=_USE_LOCAL,
+                    purl=purl, bom_ref=purl, properties={SOURCE_PROPERTY: path.lstrip("/")},
+                )
+            )  # fmt: skip
+            files.located.setdefault(purl, set()).add(path)
 
 
 def _version_members(sbom: Sbom, files: ProjectFiles) -> None:
@@ -397,6 +517,33 @@ def _version_members(sbom: Sbom, files: ProjectFiles) -> None:
     _rename_refs(sbom, renamed)
 
 
+def _name_npm_members(sbom: Sbom, files: ProjectFiles) -> None:
+    """Give npm workspace members one name and version: syft lists the link to one and its folder as two packages."""
+    members = {
+        f"/{path.relative_to(files.root).as_posix()}": found
+        for path in files.named("package-lock.json", "npm-shrinkwrap.json") if (found := npm_members(path))
+    }  # fmt: skip
+    if not members:
+        return
+    renamed: dict[str, str] = {}
+    for component in sbom.components:
+        parsed = parse_purl(component.purl or "")
+        if parsed is None or parsed.type != "npm":
+            continue
+        paths = {v for k, v in component.properties.items() if _LOCATION.fullmatch(k)}
+        named = f"{parsed.namespace}/{parsed.name}" if parsed.namespace else parsed.name, parsed.version or None
+        real = {members.get(path, {}).get(named) for path in paths}
+        if len(real) != 1 or (member := real.pop()) is None or member == named:
+            continue
+        namespace, _, component.name = member[0].rpartition("/")
+        component.group, component.version, component.cpe = namespace or None, member[1], None
+        component.purl = PackageURL("npm", namespace or None, component.name, member[1]).to_string()
+        if component.bom_ref:
+            renamed[component.bom_ref] = component.purl
+        component.bom_ref = component.purl
+    _rename_refs(sbom, renamed)
+
+
 def _merge_looked_for(sbom: Sbom) -> None:
     """A library a C or C++ build looks for by name is the one the project has a version of, when it has one."""
 
@@ -414,6 +561,48 @@ def _merge_looked_for(sbom: Sbom) -> None:
     }
     sbom.components = [c for c in sbom.components if c.bom_ref not in renamed]
     _rename_refs(sbom, renamed)
+
+
+def _merge_same(sbom: Sbom) -> None:
+    """List a package once that two files, or two copies in one tree, gave the same purl. References have to be unique."""
+    first: dict[str, Component] = {}
+    kept: list[Component] = []
+    renamed: dict[str, str] = {}
+    for component in sbom.components:
+        same = first.setdefault(component.purl, component) if component.purl else component
+        if same is component or component.components:
+            kept.append(component)
+            continue
+        same.hashes = same.hashes or component.hashes
+        same.licenses = same.licenses or component.licenses
+        same.supplier = same.supplier or component.supplier
+        same.cpe = same.cpe or component.cpe
+        same.properties = {**component.properties, **same.properties}
+        if "required" in (same.scope, component.scope) or None in (same.scope, component.scope):  # one of them ships
+            same.scope = "required" if "required" in (same.scope, component.scope) else None
+        same.bom_ref = same.bom_ref or component.bom_ref
+        if component.bom_ref and same.bom_ref and component.bom_ref != same.bom_ref:
+            renamed[component.bom_ref] = same.bom_ref
+    sbom.components = kept
+    _rename_refs(sbom, renamed)
+
+
+def _drop_stray_links(sbom: Sbom) -> None:
+    """Remove links from and to what is not in the SBOM any more, such as a copy inside a package that was left out."""
+    root = sbom.metadata.component
+    if root is not None and not root.bom_ref:
+        return  # which of the refs is the project is not known
+    known: set[str | None] = set()
+    waiting = [*sbom.components, *([root] if root is not None else [])]
+    while waiting:
+        component = waiting.pop()
+        known.add(component.bom_ref or component.purl)
+        waiting += component.components
+    if root is None:  # it can still have an entry
+        known |= {d.ref for d in sbom.dependencies} - {r for d in sbom.dependencies for r in d.depends_on}
+    sbom.dependencies = [d for d in sbom.dependencies if d.ref in known]
+    for dependency in sbom.dependencies:
+        dependency.depends_on = [r for r in dependency.depends_on if r in known]
 
 
 def _rename_refs(sbom: Sbom, renamed: dict[str, str]) -> None:
@@ -457,6 +646,11 @@ def _fix_root(sbom: Sbom, project_path: Path, ecosystems: list[str], details: Co
         root.version = manifest.version
         details.root = f"{root.name} {root.version} (version from {manifest.source})"
 
+    if root.purl and not root.version:
+        # A generator that knows the root's purl has already told it apart from its
+        # packages: a dependency of the same name must not lend it a version.
+        return
+
     # The project's own package, listed as a component: fold it into the root.
     names = {root.name.lower()}
     if root.group:
@@ -465,21 +659,106 @@ def _fix_root(sbom: Sbom, project_path: Path, ecosystems: list[str], details: Co
         c
         for c in sbom.components
         if names & _component_names(c)
-        and (not root.version or not c.version or c.version == root.version)
+        and (not root.version or not c.version or _same_release(c.version, root.version))
         and c.type != ComponentType.FILE
         and (root.group is None or _purl_namespace(c) in ("", root.group.lower()))
     ]
-    if len(own) != 1 or not _is_project_package(own[0], ecosystems):
+    own = [c for c in own if _is_project_package(c, ecosystems)]
+    # A project of two languages is a package of each, in the same version.
+    if not own or len(own) > 1 and not (root.version and all(c.version for c in own) and len({_purl_type(c) for c in own}) == len(own)):
         return
-    package = own[0]
-    sbom.components = [c for c in sbom.components if c is not package]
-    root.version = root.version or package.version
-    root.licenses = root.licenses or package.licenses
-    if package.bom_ref:
-        if root.bom_ref is None:
-            root.bom_ref = package.bom_ref
+    sbom.components = [c for c in sbom.components if not any(c is o for o in own)]
+    root.version = root.version or own[0].version
+    root.licenses = root.licenses or next((c.licenses for c in own if c.licenses), [])
+    refs = [c.bom_ref for c in own if c.bom_ref]
+    if refs:
+        root.bom_ref = root.bom_ref or refs[0]
+        _rename_refs(sbom, {ref: root.bom_ref for ref in refs if ref != root.bom_ref})
+
+
+def _same_release(a: str, b: str) -> bool:
+    """Whether two spellings are one version: Python makes ``2.3.0.dev0`` of ``2.3.0.dev``."""
+    if a == b:
+        return True
+    try:
+        return Version(a) == Version(b)
+    except InvalidVersion:
+        return False
+
+
+#: A package's own description, at the top of the project it is of. LuaRocks authors keep one for each release.
+_DESCRIBES_ITSELF = re.compile(r"/(?:(?:rockspecs?/)?[^/]+\.rockspec|DESCRIPTION|ebin/[^/]+\.app|[^/]+\.opam)")
+
+
+def _drop_the_project(sbom: Sbom, files: ProjectFiles, details: CompletionDetails, native: bool) -> None:
+    """Take out what is the project itself: Syft lists what a ``DESCRIPTION``, rockspec or ``.app`` file describes as a package."""
+    root = sbom.metadata.component
+    if root is None:
+        return
+    own: list[Component] = []
+    for component in sbom.components:
+        purl = parse_purl(component.purl) if component.purl else None
+        if purl is None:
+            continue
+        places = files.located.get(component.purl or "", ())
+        if places and all(map(_DESCRIBES_ITSELF.fullmatch, places)):
+            stems = {Path(p).stem for p in places}
+            if _component_key(component, "") in files.own_formats or stems == {purl.name}:
+                own.append(component)
+        elif purl.type == "generic" and native and not component.version and component.name.lower() == (root.name or "").lower():
+            own.append(component)  # one part of a C library that looks for the library
+    if not own:
+        return
+    sbom.components = [c for c in sbom.components if not any(c is o for o in own)]
+    root.bom_ref = root.bom_ref or "root"
+    _rename_refs(sbom, {c.bom_ref: root.bom_ref for c in own if c.bom_ref})
+    names = {c.name for c in own if not (c.purl or "").startswith("pkg:generic/")}
+    if len(names) == 1 and details.root and details.root.endswith("(from the directory name)"):
+        root.name = names.pop()
+        versions = {c.version for c in own} - {None, "", "UNKNOWN"}
+        root.version = versions.pop() if len(versions) == 1 else None
+        root.licenses = root.licenses or own[0].licenses
+        place = min(p for c in own for p in files.located[c.purl or ""]).lstrip("/")
+        details.root = f"{root.name}{' ' + root.version if root.version else ''} (from {place})"
+
+
+def _drop_java_tests(sbom: Sbom, files: ProjectFiles) -> None:
+    """Take out what Syft read in a ``pom.xml`` that only tests use, when the build itself could not be followed.
+
+    That needs lookups. Which packages the project asks for itself, and what for, is in its own files.
+    """
+    from sbombox_core.generate.java import java_projects, read_java_project
+    from sbombox_core.generate.poms import PomReader
+
+    if _build_tool_ran(sbom, "maven"):
+        return
+    listed = [
+        c for c in sbom.components
+        if _purl_type(c) == "maven" and (places := files.located.get(c.purl or "")) and all(p.endswith("/pom.xml") for p in places)
+    ]  # fmt: skip
+    if not listed:
+        return
+    here = JavaCopies(files.root)
+    reader = PomReader(may_ask=lambda *_: False, installed=here.pom, told_catalog=here.catalog, downloaded=here.versions)
+    shipped: set[tuple[str, str]] = set()
+    tests: set[tuple[str, str]] = set()
+    for folder in java_projects(files):
+        project = read_java_project(files if folder == files.root else ProjectFiles(folder), reader)
+        for module in project.modules if project is not None else []:
+            tests |= {d.key[:2] for d in module.development} | {d.key[:2] for d in module.dependencies if d.scope == "test"}
+            shipped |= {d.key[:2] for d in module.dependencies if d.scope != "test"}
+    gone: set[str | None] = set()
+    for component in listed:
+        purl = parse_purl(component.purl or "")
+        if purl is None or (purl.namespace or "", purl.name) not in tests - shipped:
+            continue
+        if files.include_dev:
+            component.scope = "excluded"
+            component.properties[DEVELOPMENT] = "true"
         else:
-            _rename_refs(sbom, {package.bom_ref: root.bom_ref})
+            gone.add(component.bom_ref)
+            files.declared_development.add(_component_key(component, "") or "")
+    sbom.components = [c for c in sbom.components if c.bom_ref is None or c.bom_ref not in gone]
 
 
 def _is_project_package(component: Component, ecosystems: list[str]) -> bool:
@@ -533,11 +812,12 @@ def _apply_lockfile(
         if key is not None and key.startswith(f"{lock.type}:"):
             by_key.setdefault(key, []).append(component)
 
+    own = {p.key for p in lock.packages if p.local}  # a release of the same name is another package
     matched: dict[int, Component] = {}
     for package in lock.packages:
         candidates = by_key.get(package.key, [])
         exact = [c for c in candidates if _same_version(c.version, package.version)]
-        loose = candidates[0] if len(candidates) == 1 and not candidates[0].version else None
+        loose = candidates[0] if len(candidates) == 1 and not candidates[0].version and (package.local or package.key not in own) else None
         found = exact[0] if exact else loose
         if found is None:
             continue
@@ -570,7 +850,7 @@ def _apply_lockfile(
     required: set[int] = set()
     for package in lock.packages:
         source = matched.get(id(package))
-        for name, version in package.requires:
+        for name, version in package.requires if package.needs is None else package.needs:
             target_package = lock.resolve(name, version)
             if target_package is None:
                 continue
@@ -595,25 +875,40 @@ def _apply_lockfile(
             add_edge(root.bom_ref, target.bom_ref)
 
 
-def drop_development(sbom: Sbom, files: ProjectFiles, located: dict[str, set[str]], names: tuple[str, ...] = UNMARKED) -> None:
-    """Remove packages that only development needs, of Yarn and Bun projects unless ``names`` has other lockfiles.
+def drop_development(sbom: Sbom, files: ProjectFiles, located: dict[str, set[str]], names: tuple[str, ...] = FOLLOWED) -> None:
+    """Remove packages that only development needs: those of ``files.only_development``, and of JavaScript projects.
 
-    These lockfiles do not mark them. Syft works it out in an order that
-    changes from run to run, and lists other ones each time. Only packages it
-    found in nothing but such lockfiles are removed.
+    Most of their lockfiles do not mark them. Syft lists those of pnpm, and for
+    Yarn and Bun other ones in each run. ``names`` has the lockfiles to do this
+    for. Only packages found in nothing but such lockfiles are removed. Generators
+    other than Syft do not say where they found a package, so that is looked up.
     """
+    unplaced = {_locked_key(c) for c in sbom.components if c.purl and not located.get(c.purl)}
+    listing = _lockfiles_listing(files, unplaced) if unplaced else {}
+    in_tests: set[tuple[str, str | None]] = set()
+    if not files.include_tests:  # Syft was told to leave their folders out, unless there is nothing else
+        outside = {k: {p for p in paths if not any(map(TEST_FOLDERS.fullmatch, p.split("/")[1:-1]))} for k, paths in listing.items()}
+        if any(outside.values()):
+            in_tests = {k for k, paths in outside.items() if not paths}
+            listing = {k: paths for k, paths in outside.items() if paths}
+    marked = {f"/{path.relative_to(files.root).as_posix()}": packages for path, packages in files.only_development.items()}
     known: dict[str, tuple[set[tuple[str, str | None]], set[tuple[str, str | None]]]] = {}
     for lock in files.locks:
         if lock.path.name in names and lock.shipped is not None:
             listed, shipped = ({(p.key, p.version) for p in packages if not p.local} for packages in (lock.packages, lock.shipped))
-            known[f"/{lock.path.relative_to(files.root).as_posix()}"] = (listed, shipped)
+            every, kept = known.setdefault(f"/{lock.path.relative_to(files.root).as_posix()}", (set(), set()))
+            every |= listed  # a pnpm-lock.yaml can hold two
+            kept |= shipped
 
-    def only_for_development(component: Component) -> bool:
-        paths = located.get(component.purl or "", set())
-        key = (_component_key(component, "") or "", component.version)
-        return bool(paths) and all(p in known and key in known[p][0] and key not in known[p][1] for p in paths)
-
-    dropped = {c.bom_ref for c in sbom.components if known and c.bom_ref and only_for_development(c)}
+    dropped = set()
+    for component in sbom.components:
+        key = _locked_key(component)
+        paths = located.get(component.purl or "") or listing.get(key, set())
+        ships = [p for p in paths if key not in marked.get(p, ()) and not (p in known and key in known[p][0] and key not in known[p][1])]
+        if component.bom_ref and not ships and (paths or key in in_tests):
+            dropped.add(component.bom_ref)
+        elif ships and all(map(_TOOLS.match, ships)):
+            component.scope = component.scope or "optional"  # what the project is only built or released with
     if dropped:
         sbom.components = [c for c in sbom.components if c.bom_ref not in dropped]
         sbom.dependencies = [d for d in sbom.dependencies if d.ref not in dropped]
@@ -621,29 +916,80 @@ def drop_development(sbom: Sbom, files: ProjectFiles, located: dict[str, set[str
             dependency.depends_on = [r for r in dependency.depends_on if r not in dropped]
 
 
+def _lockfiles_listing(files: ProjectFiles, wanted: set[tuple[str, str | None]]) -> dict[tuple[str, str | None], set[str]]:
+    """Which lockfiles and requirements files have each of the ``wanted`` packages, as ``/path/from/root``."""
+    found: dict[tuple[str, str | None], set[str]] = {}
+    listed = [(lock.path, {(p.key, p.version) for p in lock.packages if not p.local}) for lock in files.locks]
+    for path, packages in [*listed, *python_listings(files).items(), *files.only_development.items()]:
+        for key in packages & wanted:
+            found.setdefault(key, set()).add(f"/{path.relative_to(files.root).as_posix()}")
+    return found
+
+
+def _locked_key(component: Component) -> tuple[str, str | None]:
+    """The key and version of ``component`` as lockfiles have it: Python names can be written in more than one way."""
+    if _purl_type(component) == "pypi":
+        return package_key("pypi", None, canonical_name(component.name)), component.version
+    return _component_key(component, "") or "", component.version
+
+
+def _ask_what_dart_packages_need(
+    files: ProjectFiles, details: CompletionDetails, client: Any, cache: LookupCache | None, sources: PackageSources
+) -> None:
+    """Give the packages of each ``pubspec.lock`` what they require, which only pub.dev and an installation say."""
+    from sbombox_core.enrich.client import RegistryClient, RegistryUnreachableError
+    from sbombox_core.generate.versions import dart_requirements
+
+    locks = [lock for lock in files.locks if lock.type == "pub" and not lock.graph]
+    wanted = {
+        (p.name, p.version) for lock in locks for p in lock.packages
+        if p.version and p.unread and sources.withheld("pub", None, p.name, p.version, origins=p.origins) is None
+    }  # fmt: skip
+    if not wanted:
+        return
+    with RegistryClient(client) as http, ThreadPoolExecutor(max_workers=_POM_READERS) as pool:
+        try:
+            found = dict(zip(wanted, pool.map(lambda p: dart_requirements(p[0], p[1], http, cache), wanted), strict=True))
+        except RegistryUnreachableError as exc:
+            details.registry_error = details.registry_error or f"registry unreachable: {exc}"
+            return
+        _note_hosts(details, http)
+    for lock in locks:
+        for package in lock.packages:
+            if package.unread and (needs := found.get((package.name, package.version or ""))) is not None:
+                package.requires, package.unread = [(name, None) for name in needs], False
+        lock.graph = not any(p.unread for p in lock.packages)
+
+
 def _add_missing(sbom: Sbom, ecosystems: list[str], files: ProjectFiles, details: CompletionDetails) -> None:
     """Add packages a release contains that the generator left out.
 
     Syft takes what a Yarn or Bun workspace member requires for a development
-    dependency. Only lockfiles the generator read are used: the project's own,
-    and those it found a package in.
+    dependency, and reads only the first part of a newer ``pnpm-lock.yaml``.
+    ``npm sbom`` leaves out packages that ``npm ls`` lists. Only lockfiles of
+    the ecosystems found are used, and those the generator found a package in.
     """
     seen = {path for paths in files.located.values() for path in paths}
-    present = {(_component_key(c, ""), _bare(c.version)) for c in sbom.components if c.purl}
+    present = {(_component_key(c, ""), _bare(c.version)): c.purl for c in sbom.components if c.purl}
     for lock in files.locks:
         path = f"/{lock.path.relative_to(files.root).as_posix()}"
         own = lock.path.parent == files.root and lock.type in ecosystems
-        if lock.path.name not in _INCOMPLETE_LOCKFILES or not (own or path in seen):
+        read = own or path in seen or (lock.path.name in FOLLOWED and "npm" in ecosystems and _in_product(lock.path, files))
+        if not read or lock.path.name not in (*FOLLOWED, "go.mod"):
             continue
         excluded = _excluded_modules(lock.path) if lock.path.name == "go.mod" else None
         for package in (lock.shipped if excluded is None else lock.packages) or ():
             key = (package.key, _bare(package.version))
             if excluded is not None and "/".join(filter(None, (package.namespace, package.name))) not in excluded:
                 continue
-            if package.local or not package.version or key in present or (excluded is not None and package.origins):
+            if package.local or not package.version or (excluded is not None and package.origins):
                 continue
-            present.add(key)
+            if key in present:
+                if path in seen and lock.path.name == "yarn.lock":  # Syft names other ones of several in each run
+                    files.located.setdefault(present[key], set()).add(path)
+                continue
             purl = PackageURL(package.type, package.namespace or None, package.name, package.version).to_string()
+            present[key] = purl
             sbom.components.append(
                 Component(
                     type=ComponentType.LIBRARY,
@@ -660,6 +1006,34 @@ def _add_missing(sbom: Sbom, ecosystems: list[str], files: ProjectFiles, details
             details.added += 1
 
 
+def _name_hex_packages(sbom: Sbom, files: ProjectFiles) -> None:
+    """Name Hex packages as hex.pm does. The generator takes the name of the application in them: ``hpack`` for ``hpack_erl``."""
+    names = {(p.alias.lower(), p.version): p.name for lock in files.locks if lock.type == "hex" for p in lock.packages if p.alias}
+    for component in sbom.components if names else ():
+        if (component.purl or "").startswith("pkg:hex/") and (name := names.get((component.name.lower(), component.version))):
+            before, component.name = component.purl or "", name
+            component.purl = PackageURL.from_string(before)._replace(name=name).to_string()
+            if before in files.located:
+                files.located.setdefault(component.purl, set()).update(files.located[before])
+
+
+def _name_swift_packages(sbom: Sbom, files: ProjectFiles) -> None:
+    """Write Swift packages as their address does. The generator writes ``Sparkle`` in lower case, and advisories go by the case."""
+    names = {f"{p.namespace}/{p.name}".lower(): p for lock in files.locks if lock.type == "swift" for p in lock.packages if p.namespace}
+    for component in sbom.components if names else ():
+        if not (component.purl or "").startswith("pkg:swift/"):
+            continue
+        before = component.purl or ""
+        purl = PackageURL.from_string(before)
+        # Syft adds the product's name to those of the first version of Package.resolved.
+        package = names.get(f"{purl.namespace}/{purl.name}".lower()) or names.get((purl.namespace or "").lower())
+        if package is not None and (package.namespace, package.name) != (purl.namespace, purl.name):
+            component.name = package.name if component.name.lower() == purl.name.lower() else component.name
+            component.purl = purl._replace(namespace=package.namespace, name=package.name).to_string()
+            if before in files.located:
+                files.located.setdefault(component.purl, set()).update(files.located[before])
+
+
 def _state_commits(sbom: Sbom, files: ProjectFiles) -> None:
     """Give Swift packages pinned to a commit that commit as their version. The generator leaves it out."""
     commits = {p.key: p.version for lock in files.locks if lock.type == "swift" for p in lock.packages if re.fullmatch(r"[0-9a-f]{40}", p.version or "")}
@@ -674,26 +1048,45 @@ def _state_commits(sbom: Sbom, files: ProjectFiles) -> None:
 
 
 def _excluded_modules(path: Path) -> set[str]:
-    """The modules of which a ``go.mod`` excludes a version. Syft before 1.58 leaves them out whatever version is used."""
+    """The modules Syft leaves out though they are used: before 1.58, those of which ``go.mod`` excludes a version."""
     text = _read_text(path, MAX_MANIFEST_BYTES) or ""
     lines = [*re.findall(r"^exclude\s+([^\s(]+)\s+v", text, re.M)]
     for block in re.findall(r"^exclude\s*\((.*?)^\)", text, re.M | re.S):
         lines += re.findall(r"^\s*([^\s/]\S*)\s+v", block, re.M)
+    # A module that stands in for another, in a version of its own next to the one required. Syft keeps one of the two.
+    swapped = re.findall(r"^\s*(?:replace\s+)?([^\s()]+)(?:\s+v\S+)?\s+=>\s+([^\s./]\S*)\s+v", text, re.M)
+    lines += {new for _, new in swapped} - {old for old, _ in swapped}
     return set(lines)
+
+
+def _in_product(path: Path, files: ProjectFiles) -> bool:
+    return files.include_tests or not any(map(TEST_FOLDERS.fullmatch, path.relative_to(files.root).parts[:-1]))
 
 
 def _left_out(sbom: Sbom, files: ProjectFiles) -> int:
     """How many packages lockfiles have only for development, of those that say which."""
-    listed = {(_component_key(c, ""), c.version) for c in sbom.components if c.purl}
+    listed = {_locked_key(c) for c in sbom.components if c.purl}
     found: set[tuple[str, str | None]] = set()
+
     for lock in files.locks:
-        if lock.shipped is None:
-            continue
-        folders = lock.path.relative_to(files.root).parts[:-1]
-        if files.include_tests or not any(map(TEST_FOLDERS.fullmatch, folders)):
+        if lock.shipped is not None and _in_product(lock.path, files):
             shipped = {(p.key, p.version) for p in lock.shipped}
             found |= {(p.key, p.version) for p in lock.packages if not p.local} - shipped
-    return len(found - listed)
+    for path, packages in files.only_development.items():
+        if _in_product(path, files):
+            found |= packages
+    return len(found - listed) + len({key for key in files.declared_development if key not in {k for k, _ in listed | found}})
+
+
+def locked_to_ship(files: ProjectFiles) -> bool:
+    """Whether a lockfile lists packages that are not known to be for development only."""
+    only_development = files.only_development or development_packages(files)
+    for lock in files.locks:
+        if _in_product(lock.path, files):
+            packages = lock.packages if lock.shipped is None else lock.shipped
+            if {(p.key, p.version) for p in packages if not p.local} - only_development.get(lock.path, set()):
+                return True
+    return False
 
 
 def _add_development(sbom: Sbom, files: ProjectFiles, development: Sequence[Component], details: CompletionDetails) -> None:
@@ -702,7 +1095,13 @@ def _add_development(sbom: Sbom, files: ProjectFiles, development: Sequence[Comp
         Component(name=name, group=group, version=version, purl=PackageURL("maven", group, name, version).to_string())
         for group, name, version in sorted(files.development)
     ]
-    for component in [*declared, *development]:
+    # Those of lockfiles in which the generator lists only what is shipped.
+    unlisted = [
+        Component(name=key.rpartition("/")[2], version=version, purl=PackageURL("pypi", None, key.rpartition("/")[2], version).to_string())
+        for path, packages in files.only_development.items() if files.include_dev and _in_product(path, files)
+        for key, version in sorted(packages, key=str) if version and key.startswith("pypi:")
+    ]  # fmt: skip
+    for component in [*declared, *development, *unlisted]:
         if _purl_type(component) == "maven" and component.name in files.java_modules:
             if component.group in {component.name, *files.java_modules[component.name]}:  # Syft repeats the name for want of a group
                 continue
@@ -713,7 +1112,7 @@ def _add_development(sbom: Sbom, files: ProjectFiles, development: Sequence[Comp
             continue
         present.add((key, _bare(component.version)))
         component.scope = "excluded"
-        component.properties["sbombox:component:development"] = "true"
+        component.properties[DEVELOPMENT] = "true"
         component.bom_ref = component.purl
         sbom.components.append(component)
         details.development += 1
@@ -751,11 +1150,21 @@ def _eclipse(
                 is_public = partial(sources.is_public_address, "p2")
                 found = resolve_eclipse(project, http, is_public, as_of=as_of, include_dev=files.include_dev)
                 files.from_registry |= found.published
-                _note_unreachable(details, http)
+                _note_hosts(details, http)
                 return [found]
             except RegistryUnreachableError as exc:
                 details.registry_error = details.registry_error or f"registry unreachable: {exc}"
     return [declared(project, include_dev=files.include_dev)]
+
+
+def read_format_files(files: ProjectFiles) -> tuple[list[Listing], set[str]]:
+    """What the files in :mod:`sbombox_core.generate.formats` list, which can be read before the generator is ready."""
+    from sbombox_core.generate.formats import read_files
+
+    npm: dict[str, set[str]] = {}
+    for package in (p for lock in files.locks if lock.type == "npm" for p in lock.packages if p.version and not p.local):
+        npm.setdefault(f"{package.namespace}/{package.name}" if package.namespace else package.name, set()).add(package.version or "")
+    return read_files(files.root, include_tests=files.include_tests, npm=npm)
 
 
 def _add_formats(sbom: Sbom, files: ProjectFiles, details: CompletionDetails, more: Sequence[Listing] = ()) -> None:
@@ -763,10 +1172,9 @@ def _add_formats(sbom: Sbom, files: ProjectFiles, details: CompletionDetails, mo
     from sbombox_core.generate.formats import key_of, read_project
 
     root = sbom.metadata.component
-    npm: dict[str, set[str]] = {}
-    for package in (p for lock in files.locks if lock.type == "npm" for p in lock.packages if p.version and not p.local):
-        npm.setdefault(f"{package.namespace}/{package.name}" if package.namespace else package.name, set()).add(package.version or "")
-    listings, files.own_formats = read_project(files.root, include_tests=files.include_tests, npm=npm, more=more)
+    read = files.formats_read if files.formats_read is not None else read_format_files(files)
+    files.formats_read = None  # what it holds is changed from here on
+    listings, files.own_formats = read_project(files.root, more=more, read=read)
     if not listings:
         return
     present: dict[str, dict[str | None, Component]] = {}
@@ -776,9 +1184,16 @@ def _add_formats(sbom: Sbom, files: ProjectFiles, details: CompletionDetails, mo
     # A release somewhere in the project says more than a range elsewhere.
     known = {key_of(c) for listing in listings for c in listing.components if c.version}
     nodes = {d.ref: d for d in sbom.dependencies}
+    #: Asked for in a manifest for development alone, by a generator that does not say so.
+    only_development: dict[str, str] = {}
+    shipped = {p.key for lock in files.locks for p in lock.packages}
     for listing in sorted(listings, key=lambda x: x.fallback):
         path = listing.path.relative_to(files.root).as_posix()
         refs: dict[str, str] = {}
+        for asked, extras in listing.extras.items():
+            files.extras.setdefault(asked, set()).update(extras)
+        if listing.path.parent == files.root and listing.path.name in _NAMES_PYTHON and _in_lockfile_above(sbom, files, listing):
+            continue  # what it asks for is listed already, in the versions of the workspace's uv.lock
         if listing.public:
             files.from_registry.update(c.purl for c in listing.components)
         names = {c.name.lower() for c in sbom.components} | {f"{c.group}/{c.name}".lower() for c in sbom.components} if listing.fallback else set()
@@ -789,6 +1204,18 @@ def _add_formats(sbom: Sbom, files: ProjectFiles, details: CompletionDetails, mo
                 continue
             versions = present.setdefault(key := key_of(component), {})
             same = versions.get(_bare(component.version))
+            if component.scope == "required" and _TOOLS.match(f"/{path}") and _purl_type(component) in _LANGUAGES:
+                component.scope = "optional"
+            if DEVELOPMENT in component.properties:
+                if not files.include_dev and same is None:
+                    files.declared_development.add(key)
+                    continue
+                if not files.include_dev and not _placed(same):
+                    only_development.setdefault(key, path)
+                    continue
+                component.scope = "excluded"
+            else:
+                shipped.add(key)
             if same is None and not component.version and versions:
                 same = next(iter(versions.values()))
             elif same is None and None in versions and component.version:
@@ -805,6 +1232,11 @@ def _add_formats(sbom: Sbom, files: ProjectFiles, details: CompletionDetails, mo
                 details.from_formats += 1
                 same = component
             elif same is not component:
+                if not _placed(same):
+                    # cyclonedx-py and cdxgen do not say which file asks for a package, or in which range, in a way this knows.
+                    same.properties[SOURCE_PROPERTY] = path
+                    if not same.version and RANGE in component.properties:
+                        same.properties[RANGE] = component.properties[RANGE]
                 same.hashes = same.hashes or component.hashes
                 same.licenses = same.licenses or component.licenses
                 same.cpe = same.cpe or component.cpe
@@ -831,6 +1263,42 @@ def _add_formats(sbom: Sbom, files: ProjectFiles, details: CompletionDetails, mo
             details.formats.append(listing.label)
         if path not in details.lockfiles:
             details.lockfiles.append(path)
+    if gone := {key for key in only_development if key not in shipped}:
+        files.declared_development |= gone
+        refs_gone = {c.bom_ref for c in sbom.components if c.purl and key_of(c) in gone}
+        sbom.components = [c for c in sbom.components if not (c.purl and key_of(c) in gone)]
+        sbom.dependencies = [d for d in sbom.dependencies if d.ref not in refs_gone]
+        for dependency in sbom.dependencies:
+            dependency.depends_on = [r for r in dependency.depends_on if r not in refs_gone]
+
+
+#: The files in which a Python project names what it needs.
+_NAMES_PYTHON = ("pyproject.toml", "setup.py", "setup.cfg", "Pipfile")
+
+
+def _in_lockfile_above(sbom: Sbom, files: ProjectFiles, listing: Listing) -> bool:
+    """Whether the generator read what ``listing`` asks for in the ``uv.lock`` of the workspace the project is a member of.
+
+    Only uv reads a lockfile above the project. Without it, or if it failed, the manifest is all there is.
+    """
+    from sbombox_core.generate.python import canonical_name, find_uv_project, read_uv_lock
+
+    uv = find_uv_project(files.root)
+    if uv is None or uv.package is None:
+        return False
+    root = sbom.metadata.component
+    if root is not None and any(k.startswith("uv:") for k in root.properties):
+        return True
+    locked = read_uv_lock(uv.lockfile)
+    found = {(canonical_name(c.name), c.version) for c in sbom.components if _purl_type(c) == "pypi"}
+    asked = {canonical_name(c.name) for c in listing.components if DEVELOPMENT not in c.properties}
+    from_index = [n for n in asked if n in locked and not any(r.local_path for r in locked[n])]
+    return bool(from_index) and all(any((n, r.version) in found for r in locked[n]) for n in from_index)
+
+
+def _placed(component: Component) -> bool:
+    """Whether it is known which file in the project a component is from."""
+    return any(k == SOURCE_PROPERTY or _LOCATION.fullmatch(k) for k in component.properties)
 
 
 def _add_native(
@@ -896,11 +1364,13 @@ def _resolve_java(
     details: CompletionDetails,
     client: Any,
     cache: LookupCache | None,
-    sources: PackageSources,
+    sources: PackageSources | None,
     answers: dict[str, Answer],
     as_of: datetime | None,
 ) -> list[Lockfile]:
     """Replace what a generator read in a ``pom.xml`` or ``build.gradle`` with everything that comes with it.
+
+    Without ``sources`` nothing is looked up, and only what Maven and Gradle have downloaded here is followed.
 
     The registry's answers, which hold licences too, go into ``answers``.
     """
@@ -909,47 +1379,73 @@ def _resolve_java(
     from sbombox_core.generate.poms import PomReader
 
     if _build_tool_ran(sbom, "maven"):
+        if files.use_build and "cdxgen" not in details.asked:
+            details.asked.append("cdxgen")
         return []
+    here = JavaCopies(files.root)
 
     def may_ask(group: str, name: str, version: str) -> bool:
-        return sources.withheld("maven", group, name, version) is None
+        return sources is not None and sources.withheld("maven", group, name, version) is None
 
     with RegistryClient(client) as http, ThreadPoolExecutor(max_workers=_POM_READERS) as pool:
-        others = sources.public_maven_repositories()
-        reader = PomReader(
-            client=http, cache=cache, may_ask=may_ask, installed=_pom, repositories=others,
-            central_only=lambda group, name: sources.central_first("maven", group, name), as_of=as_of,
-            downloaded=downloaded_versions(files.root),
+        copies: dict[str, Any] = dict(installed=here.pom, module=here.module, told_catalog=here.catalog, downloaded=here.versions)
+        reader = PomReader(may_ask=may_ask, as_of=as_of, **copies) if sources is None else PomReader(
+            client=http, cache=cache, may_ask=may_ask, repositories=sources.public_maven_repositories(), as_of=as_of,
+            central_only=lambda group, name: sources.central_first("maven", group, name),
+            in_public=sources.named_in_public, may_fetch_from=sources.is_another_public_repository, **copies,
         )  # fmt: skip
+        by_build: list[Lockfile] = []
         projects: list[JavaProject] = []
         locks: list[Lockfile] = []
         try:
             for folder in java_projects(files):
                 own = files if folder == files.root else ProjectFiles(folder)
-                project = read_java_project(own, reader, _react_native_versions(files, folder))
+                for _ in range(_MAX_READINGS):
+                    project = read_java_project(own, reader, _react_native_versions(files, folder))
+                    if answer := _ask_build(files, own, project, reader, details):
+                        break
+                    lock = project.resolve(reader, pool) if project is not None else None
+                    if not reader.again():
+                        break
                 if project is not None:
                     for module in project.modules:
                         files.java_modules.setdefault(module.name, set()).add(module.group)
+                if answer is not None:
+                    by_build.append(answer.lock)
+                    _add_tests_of_build(files, project, answer)
+                    continue
                 if project is not None and files.include_dev:
                     files.development |= project.development()
                     needs = project.development_packages(reader, pool)
                     files.development |= set(needs)
                     for package, needed in needs.items():
                         files.development_needs.setdefault(package, set()).update(needed)
-                if project is not None and (lock := project.resolve(reader, pool)).packages:
+                if project is None or lock is None:
+                    continue
+                if lock.packages:
                     projects.append(project)
                     locks.append(lock)
+                else:
+                    details.unread += project.unread
             if files.eclipse is not None and (target := files.eclipse.maven_project()) is not None:
                 if (lock := target.resolve(reader, pool)).packages:
                     projects.append(target)
                     locks.append(lock)
         except RegistryUnreachableError as exc:
             details.registry_error = f"registry unreachable: {exc}"
-            return []
-        details.throttled += [h for h in http.skipped_hosts if h not in details.throttled]
-        details.slowed += [h for h in http.slowed_hosts if h not in details.slowed]
-        _note_unreachable(details, http)
+            details.unread = 0
+            return _resolve_java(sbom, files, details, client, cache, None, answers, as_of)  # with what is on this machine
+        if sources is not None:
+            details.throttled += [h for h in http.skipped_hosts if h not in details.throttled]
+            details.slowed += [h for h in http.slowed_hosts if h not in details.slowed]
+            _note_hosts(details, http)
+    if sources is None:
+        if not reader.found_here:  # the generator read the same files
+            projects, locks = [], []
+        listed = {(p.namespace, p.name, p.version) for lock in locks for p in lock.packages}
+        details.not_here = len(listed & reader.not_found)
     details.unread += sum(p.unread + len(p.unresolved) for p in projects)
+    locks += by_build
     if not locks:
         return []
     answers.update(reader.answers)
@@ -959,12 +1455,55 @@ def _resolve_java(
     return locks
 
 
+def _ask_build(files: ProjectFiles, own: ProjectFiles, project: JavaProject | None, reader: Any, details: CompletionDetails) -> Any:
+    """What the Maven or Gradle build in ``own`` says it ships, if the user lets it run and it gives an answer."""
+    from sbombox_core.generate import _resolve_command
+    from sbombox_core.generate.java_build import BuildFailed, ask_gradle, ask_maven, build_tool
+
+    folder = own.root
+    if not files.use_build:
+        return None
+    if folder in files.built:
+        return files.built[folder]
+    files.built[folder] = None
+    tool = "maven" if (folder / "pom.xml").is_file() else "gradle"
+    if tool == "gradle" and (own.named("gradle.lockfile") or not any((folder / f"{n}.gradle{e}").is_file() for n in ("build", "settings") for e in ("", ".kts"))):
+        return None  # the lockfile is the build's own answer, or it is a build of another kind
+    try:
+        command = build_tool(folder, tool, files.root, lambda name: _resolve_command(name, files.root))
+        if tool == "maven":
+            ships = {(m.group, m.name) for m in project.modules} if project is not None else set(reader.local)
+            answer = ask_maven(folder, command, lambda *module: module in reader.local and module not in ships, lambda *module: module in reader.local)
+        else:
+            leaves_out = project.leaves_out if project is not None else lambda *_: False
+            answer = ask_gradle(folder, command, leaves_out, tests=files.include_dev)
+    except BuildFailed as exc:
+        where = "" if folder == files.root else f" in {folder.relative_to(files.root).as_posix()}"
+        details.not_asked.append(f"{exc}{where}")
+        return None
+    if tool.capitalize() not in details.asked:
+        details.asked.append(tool.capitalize())
+    files.built[folder] = answer
+    return answer
+
+
+def _add_tests_of_build(files: ProjectFiles, project: JavaProject | None, answer: Any) -> None:
+    if not files.include_dev:
+        return
+    files.development |= set(answer.development)
+    for package, needed in answer.development.items():
+        files.development_needs.setdefault(package, set()).update(needed)
+    # Annotation processors are on no class path of the software or its tests.
+    told = {(p.namespace, p.name) for p in answer.lock.packages} | {p[:2] for p in answer.development}
+    files.development |= {p for p in (project.development() if project is not None else ()) if p[:2] not in told}
+
+
 #: Every public Julia and Swift package there is an index of. Reading these says nothing about which of them are used here.
 _JULIA_PACKAGES = "https://raw.githubusercontent.com/JuliaRegistries/General/HEAD/Registry.toml"
 _SWIFT_PACKAGES = "https://raw.githubusercontent.com/SwiftPackageIndex/PackageList/main/packages.json"
 
 
-def _know_public_packages(sbom: Sbom, sources: PackageSources, client: Any, details: CompletionDetails) -> None:
+def know_public_packages(sbom: Sbom, sources: PackageSources, client: Any = None, details: CompletionDetails | None = None) -> None:
     """Tell the Swift and Julia packages that are public from those that may not be, without naming any of them to anyone."""
     from sbombox_core.enrich.client import RegistryClient, RegistryUnreachableError
 
@@ -981,7 +1520,8 @@ def _know_public_packages(sbom: Sbom, sources: PackageSources, client: Any, deta
             if is_swift:
                 listed = http.fetch(_SWIFT_PACKAGES).value
         except RegistryUnreachableError as exc:
-            details.registry_error = details.registry_error or f"registry unreachable: {exc}"
+            if details is not None:
+                details.registry_error = details.registry_error or f"registry unreachable: {exc}"
             return
     if isinstance(listed, list):
         sources.public_repositories = frozenset(
@@ -1001,7 +1541,16 @@ def _choose_versions(
     """Give packages asked for by a range the newest release in it, as a build without a lockfile does."""
     from sbombox_core.enrich.client import RegistryClient, RegistryUnreachableError
     from sbombox_core.generate.upstream import is_public
-    from sbombox_core.generate.versions import ASKED, branch_head, charts, choose, perl_release, public_charts, releases, repository_of
+    from sbombox_core.generate.versions import (
+        ASKED,
+        branch_head,
+        charts,
+        choose,
+        perl_release,
+        public_charts,
+        releases,
+        repository_of,
+    )
 
     todo = []
     for component in sbom.components:
@@ -1062,7 +1611,7 @@ def _choose_versions(
         details.slowed += [h for h in http.slowed_hosts if h not in details.slowed]
         if http.answered_hosts:
             details.registry_error = None if (details.registry_error or "").startswith("registry unreachable") else details.registry_error
-        _note_unreachable(details, http)
+        _note_hosts(details, http)
     present = {c.purl: c.bom_ref for c in sbom.components}
     renamed: dict[str, str] = {}
     dropped: set[int] = set()
@@ -1091,6 +1640,154 @@ def _choose_versions(
     for dependency in sbom.dependencies:
         dependency.ref = renamed.get(dependency.ref, dependency.ref)
         dependency.depends_on = list(dict.fromkeys(renamed.get(r, r) for r in dependency.depends_on))
+
+
+#: Files that name packages and not what these bring.
+_NAMING = re.compile(
+    r"(?i).*requirements[^/]*\.(?:txt|in)|requirements/[^/]+\.(?:txt|in)|pyproject\.toml|setup\.(?:py|cfg)|pipfile|package\.json|deno\.jsonc?|gemfile|"
+    r"gems\.rb|[^/]+\.gemspec|composer\.json|cargo\.toml|mix\.exs|pubspec\.ya?ml|description|environment\.ya?ml|[^/]*(?:dockerfile|containerfile)[^/]*"
+)
+#: The kind of package that each of these files names.
+_NAMED_IN = {
+    "npm": re.compile(r"(?i)package\.json|deno\.jsonc?"), "gem": re.compile(r"(?i)gemfile|gems\.rb|.+\.gemspec"), "composer": re.compile(r"(?i)composer\.json"),
+    "pypi": re.compile(r"(?i).*\.(?:txt|in)|pyproject\.toml|setup\.(?:py|cfg)|pipfile"), "cargo": re.compile(r"(?i)cargo\.toml"),
+    "hex": re.compile(r"(?i)mix\.exs"), "pub": re.compile(r"(?i)pubspec\.ya?ml"), "cran": re.compile("DESCRIPTION"),
+}  # fmt: skip
+_COMPILED = re.compile(r"--hash=sha256:|(?i:autogenerated|generated) by|pip-compile|uv pip compile|pip freeze")
+
+
+def _follow(
+    sbom: Sbom, files: ProjectFiles, details: CompletionDetails, client: Any, cache: LookupCache | None, sources: PackageSources, as_of: datetime | None
+) -> None:
+    """Add what the packages of projects without a lockfile bring, in the versions a build gets today."""
+    from sbombox_core.enrich.client import RegistryClient, RegistryUnreachableError
+    from sbombox_core.generate.followed import FOLLOWED_TYPES, Node, follow, python_name
+    from sbombox_core.generate.formats import key_of
+    from sbombox_core.generate.formats.manifests import _PYTHON_LOCKS, _locked, scanned
+
+    complete: dict[str, bool] = {}
+
+    def names_only(component: Component) -> str | None:
+        """The file that asks for a package, if that does not say what this brings."""
+        for place in [component.properties.get(SOURCE_PROPERTY), *(v for k, v in component.properties.items() if _LOCATION.fullmatch(k))]:
+            place = (place or "").lstrip("/")
+            if not _NAMING.fullmatch("/".join(place.split("/")[-2:])) and not _NAMING.fullmatch(place.rpartition("/")[2]):
+                continue
+            if place not in complete:
+                path = files.root / place
+                text = (_read_text(path, MAX_MANIFEST_BYTES) or "") if place.endswith((".txt", ".in")) else ""
+                with scanned(files.root):
+                    complete[place] = bool(_COMPILED.search(text[:200_000])) or path.suffix in (".txt", ".in") and _locked(path, *_PYTHON_LOCKS)
+            if not complete[place]:
+                return place
+        return None
+
+    asked: dict[str, list[tuple[Component, Any, str]]] = {}
+    for component in sbom.components:
+        parsed = parse_purl(component.purl) if component.purl else None
+        if parsed is None or component.scope not in (None, "required") or DEVELOPMENT in component.properties:
+            continue
+        place = names_only(component)
+        if not place:
+            continue
+        if parsed.type in FOLLOWED_TYPES and component.version and sources.withheld_component(component) is None:
+            asked.setdefault(parsed.type, []).append((component, parsed, place))
+        else:  # private, from Git or without a version: what it brings is not known
+            details.unfollowed.update(kind for kind, names in _NAMED_IN.items() if names.fullmatch(place.rpartition("/")[2]))
+    details.followed.update({kind: 0 for kind in FOLLOWED_TYPES if kind not in asked and kind not in details.unfollowed})
+    if not asked:
+        return
+    present = {(key_of(c), c.version): c for c in reversed(sbom.components) if c.purl and c.version and parse_purl(c.purl) is not None}
+    links = {d.ref: d for d in sbom.dependencies}
+    renamed: dict[str, str] = {}
+    dropped: set[int] = set()
+    with RegistryClient(client) as http:
+        for kind, items in sorted(asked.items()):
+            extras: dict[str, set[str]] = {}
+            for (of, name), some in files.extras.items():
+                extras.setdefault(python_name(name) if kind == "pypi" else name.lower(), set()).update(some if of == kind else ())
+            direct = []
+            for component, parsed, _ in items:
+                name = f"{parsed.namespace}/{parsed.name}" if parsed.namespace else parsed.name
+                wanted = component.properties.get(RANGE)
+                named = python_name(name) if kind == "pypi" else name.lower()
+                direct.append(Node(name, component.version or "", pinned=wanted is None, wants=[wanted] if wanted else [],
+                                   extras=set(extras.get(named, ("default",) if kind == "cargo" else ()))))  # fmt: skip
+
+            def may_ask(name: str, kind: str = kind) -> bool:
+                namespace, short = _split_name(kind, name)
+                return package_key(kind, namespace, short) not in files.own_formats and not sources.is_listed(kind, namespace, short)
+
+            try:
+                nodes = follow(kind, direct, http, cache, as_of, _pythons(files), may_ask)
+            except RegistryUnreachableError as exc:
+                details.registry_error = details.registry_error or f"registry unreachable: {exc}"
+                continue
+            refs: dict[int, str] = {}
+            for node, (component, parsed, _) in zip(direct, items, strict=True):
+                if node.version != component.version:  # what others allow decides it too
+                    old, component.version = component.bom_ref, node.version
+                    component.purl = parsed._replace(version=node.version).to_string()
+                    other = present.setdefault((key_of(component), node.version), component)
+                    if other is not component:
+                        dropped.add(id(component))
+                    else:
+                        component.bom_ref = component.purl
+                    if old and other.bom_ref:
+                        renamed[old] = other.bom_ref
+                    component = other
+                component.bom_ref = component.bom_ref or component.purl
+                refs[id(node)] = component.bom_ref or ""
+                if component.purl:
+                    files.from_registry.add(component.purl)
+            came_from = {id(node): place for node, (_, _, place) in zip(direct, items, strict=True)}
+            for node in nodes:
+                for _, target in node.needs:
+                    came_from.setdefault(id(target), came_from.get(id(node), ""))
+                if id(node) in refs:
+                    continue
+                namespace, short = _split_name(kind, node.name)
+                purl = PackageURL(kind, namespace or None, short, node.version).to_string()
+                component = Component(name=short, group=namespace or None, version=node.version, purl=purl, bom_ref=purl)
+                known = present.setdefault((key_of(component), node.version), component)
+                if known is component:
+                    component.type = ComponentType.LIBRARY
+                    component.scope = "optional" if node.optional else "required"
+                    component.properties = {SOURCE_PROPERTY: came_from.get(id(node), ""), **({RANGE: node.wants[0][:200]} if node.wants else {})}
+                    sbom.components.append(component)
+                    files.from_registry.add(purl)
+                    details.followed[kind] = details.followed.get(kind, 0) + 1
+                elif known.scope == "optional" and not node.optional:
+                    known.scope = "required"
+                known.bom_ref = known.bom_ref or known.purl
+                refs[id(node)] = known.bom_ref or ""
+            for node in nodes:
+                source = refs[id(node)]
+                if source not in links:
+                    links[source] = Dependency(ref=source)
+                    sbom.dependencies.append(links[source])
+                for _, target in node.needs:
+                    if (ref := refs.get(id(target))) and ref != source and ref not in links[source].depends_on:
+                        links[source].depends_on.append(ref)
+                        details.graph_edges += 1
+            details.followed.setdefault(kind, 0)
+        details.throttled += [h for h in http.skipped_hosts if h not in details.throttled]
+        details.slowed += [h for h in http.slowed_hosts if h not in details.slowed]
+        _note_hosts(details, http)
+    sbom.components = [c for c in sbom.components if id(c) not in dropped]
+    _rename_refs(sbom, renamed)
+
+
+def _pythons(files: ProjectFiles) -> tuple[str, ...]:
+    """The versions of Python the project says it runs on, of those that still get updates."""
+    from sbombox_core.generate.followed import PYTHONS
+    from sbombox_core.generate.versions import fits, requirements
+
+    text = "\n".join(_read_text(files.root / name, MAX_MANIFEST_BYTES) or "" for name in ("pyproject.toml", "setup.cfg", "setup.py"))
+    m = re.search(r"""\b(?:requires-python|python_requires)\s*=\s*["']?([^"'\n]+)""", text)
+    stated = m[1].strip() if m else ""
+    alternatives = requirements("pypi", stated)
+    return tuple(p for p in PYTHONS if alternatives and any(fits("pypi", tests, f"{p}.99") for tests in alternatives)) or PYTHONS
 
 
 def _react_native_versions(files: ProjectFiles, folder: Path) -> dict[str, str]:
@@ -1124,8 +1821,9 @@ def _resolve_dotnet(
         return []
     with RegistryClient(client) as http, ThreadPoolExecutor(max_workers=_POM_READERS) as pool:
         reader = NuspecReader(
-            http, cache, installed=_nuspec, as_of=as_of,
+            http, cache, installed=_nuspec, as_of=as_of, users=files.nuget_users,
             may_ask=lambda name: sources.withheld("nuget", None, name, None) is None,
+            feeds=lambda name, version: sources.nuget_feeds(name, None, version), found_in=sources.nuget_found,
         )  # fmt: skip
         try:
             lock = project.resolve(reader, pool)
@@ -1134,8 +1832,9 @@ def _resolve_dotnet(
             return []
         details.throttled += [h for h in http.skipped_hosts if h not in details.throttled]
         details.slowed += [h for h in http.slowed_hosts if h not in details.slowed]
-        _note_unreachable(details, http)
+        _note_hosts(details, http)
     details.unread += len(project.unresolved)
+    details.other_sdks = sorted({sdk for target in project.targets if not target.test for sdk in target.sdks})
     if not lock.packages:
         return []
     answers.update(reader.answers)
@@ -1210,7 +1909,7 @@ def _replace_named(
 
 
 def lockfiles_of_packages(sbom: Sbom) -> dict[str, set[str]]:
-    """purl -> the files syft found the package in. Read before duplicates are merged, which keeps one's."""
+    """purl -> the files syft found the package in."""
     located: dict[str, set[str]] = {}
     for component in sbom.components:
         if component.purl:
@@ -1261,6 +1960,16 @@ def _correct_links(sbom: Sbom, files: ProjectFiles, details: CompletionDetails) 
             unusable.add(path)
         trees.setdefault(path, []).append({(p.key, _bare(p.version)): (lock, p) for p in lock.packages})
 
+    def entries(path: str, package: tuple[str, str | None]) -> list[tuple[Lockfile, LockedPackage]]:
+        """What the lockfile says about ``package``. Of a Yarn workspace member it does not say the version.
+
+        A project can also use the published copy of a member. In one version, the two are one component.
+        """
+        found = [tree[package] for tree in trees[path] if package in tree]
+        if path.endswith("/yarn.lock") and (not found or named[package[0]] == 1):
+            found += [tree[package[0], None] for tree in trees[path] if package[1] is not None and (package[0], None) in tree and tree[package[0], None][1].local]
+        return found
+
     refs: dict[tuple[str, str | None], str] = {}
     packages: dict[str, tuple[str, str | None]] = {}
     for component in sbom.components:
@@ -1268,24 +1977,31 @@ def _correct_links(sbom: Sbom, files: ProjectFiles, details: CompletionDetails) 
         if key is not None and component.bom_ref:
             packages[component.bom_ref] = (key, _bare(component.version))
             refs.setdefault((key, _bare(component.version)), component.bom_ref)
+    named = Counter(key for key, _ in packages.values())
     nodes = {d.ref: d for d in sbom.dependencies}
+    members = {
+        (path, package[0]): ref
+        for component in sbom.components if (ref := component.bom_ref or "") in packages
+        for path in files.located.get(component.purl or "", ()) if path in trees
+        for package in [packages[ref]] if any(p.local for _, p in entries(path, package))
+    }  # fmt: skip
 
     for component in sbom.components:
         paths = files.located.get(component.purl or "")
         if not paths or component.bom_ref not in packages or any(p in unusable or p not in trees for p in paths):
             continue
         ref = component.bom_ref
-        found = [[tree[packages[ref]] for tree in trees[p] if packages[ref] in tree] for p in sorted(paths)]
+        found = [[(p, *entry) for entry in entries(p, packages[ref])] for p in sorted(paths)]
         if not all(found):
             continue
         targets: dict[str, None] = {}
         unknown: set[str] = set()
-        for lock, package in (entry for entries in found for entry in entries):
-            for name, version in package.requires:
+        for path, lock, package in (entry for of_path in found for entry in of_path):
+            for name, version in package.requires if package.needs is None or files.include_dev else package.needs:
                 target = lock.resolve(name, version)
                 if target is None:
                     unknown.add(package_key(lock.type, *_split_name(lock.type, name)))
-                elif (wanted := refs.get((target.key, _bare(target.version)))) and wanted != ref:
+                elif (wanted := (members.get((path, target.key)) if target.local else None) or refs.get((target.key, _bare(target.version)))) and wanted != ref:
                     targets[wanted] = None
         ecosystem = packages[ref][0].partition(":")[0]
         node = nodes.get(ref)
@@ -1407,7 +2123,7 @@ def _compare_copies(
                 return None
 
         found = list(pool.map(compare, todo))
-        _note_unreachable(details, http)
+        _note_hosts(details, http)
     for (component, _, _), match in zip(todo, found, strict=True):
         if match is None:
             continue
@@ -1493,11 +2209,13 @@ def _from_registries(
     cache: LookupCache | None,
     sources: PackageSources,
     answers: dict[str, Answer],
+    ahead: LookupsAhead | None = None,
 ) -> None:
     """Ask registries for what is still missing, one lookup per package, in parallel."""
     from sbombox_core.enrich.registries import REGISTRY_TYPES, facts_from_address
 
     todo: list[tuple[Component, Any, set[str]]] = []
+    judged: list[tuple[Component, str | None]] = []
     for component in sbom.components:
         parsed = parse_purl(component.purl) if component.purl else None
         if parsed is None or parsed.type not in REGISTRY_TYPES or not (parsed.version or component.version):
@@ -1518,8 +2236,10 @@ def _from_registries(
         source = sources.withheld(
             parsed.type, parsed.namespace, name, version, purl=component.purl, origins=purl_origins(component)
         )
+        judged.append((component, source))
         if source is None:
-            todo.append((component, parsed, needs))
+            if version != "UNKNOWN" or parsed.type not in _ASKED_BY_VERSION:
+                todo.append((component, parsed, needs))
         else:
             details.withheld[source] = details.withheld.get(source, 0) + 1
             # The owner can still be read from the package's own address, without asking anyone.
@@ -1527,12 +2247,36 @@ def _from_registries(
             _apply_facts(component, facts_from_address(parsed.type, parsed.namespace, name, repository))
     if not todo:
         return
+    if any(c.purl and c.purl.startswith("pkg:npm/") and s is not None and sources.is_registry(s) for c, s in judged):
+        # With a private registry about, npm's digest shows whether a package is the public one of that name.
+        for component, parsed, needs in todo:
+            if parsed.type == "npm" and not sources.is_stated("npm", parsed.namespace, parsed.name, component.version):
+                needs.add("hash")
 
     from sbombox_core.enrich.client import RegistryClient, RegistryUnreachableError, host_limit
     from sbombox_core.enrich.registries import first_host, lookup, prefetch
 
     def central_first(parsed: Any) -> bool:
         return sources.central_first(parsed.type, parsed.namespace, parsed.name)
+
+    def apply(component: Component, parsed: Any, facts: PackageFacts) -> None:
+        details.from_cache += facts.cached
+        if parsed.type == "npm" and _another_archive(component, facts):
+            details.mismatched.append(f"{component.name} {parsed.version or component.version or ''}")
+        else:
+            details.from_registry += _apply_facts(component, facts)
+
+    if ahead is not None:
+        ahead.wait()
+        left = []
+        for component, parsed, needs in todo:
+            facts = None if parsed.qualifiers else ahead.facts(parsed.type, parsed.namespace, parsed.name, parsed.version or component.version or "", needs)
+            if facts is None:
+                left.append((component, parsed, needs))
+            else:
+                apply(component, parsed, facts)
+        if not (todo := left):
+            return
 
     lock = threading.Lock()
     failure: list[str] = []
@@ -1557,11 +2301,7 @@ def _from_registries(
                 failure.append(f"registry unreachable: {exc}")
             return
         with lock:
-            details.from_cache += facts.cached
-            if parsed.type == "npm" and _another_archive(component, facts):
-                details.mismatched.append(f"{component.name} {version}")
-            else:
-                details.from_registry += _apply_facts(component, facts)
+            apply(component, parsed, facts)
 
     # One pool per ecosystem, so packages waiting for one registry do not hold up another's.
     by_type: dict[str, list[tuple[Component, Any, set[str]]]] = {}
@@ -1590,13 +2330,14 @@ def _from_registries(
         if http.unreachable_hosts and not http.answered_hosts:
             details.registry_error = details.registry_error or next(iter(failure), None)
         else:
-            _note_unreachable(details, http)
+            _note_hosts(details, http)
     details.throttled = sorted({*details.throttled, *http.skipped_hosts})
     details.slowed = sorted({*details.slowed, *http.slowed_hosts} - set(details.throttled))
 
 
-def _note_unreachable(details: CompletionDetails, http: RegistryClient) -> None:
+def _note_hosts(details: CompletionDetails, http: RegistryClient) -> None:
     details.unreachable = sorted({*details.unreachable, *http.unreachable_hosts})
+    details.copied = sorted({*details.copied, *http.copied_hosts})
 
 
 def _another_archive(component: Component, facts: Any) -> bool:

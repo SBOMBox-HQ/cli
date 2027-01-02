@@ -30,6 +30,6 @@ def _no_package_manager_settings(tmp_path_factory: pytest.TempPathFactory, monke
         "SBOMBOX_PUBLIC_MIRRORS", "GOENV", "GOPRIVATE", "GONOPROXY", "GONOSUMDB", "GOPROXY", "CONAN_HOME", "APPDATA",
         "NPM_CONFIG_REGISTRY", "npm_config_registry", "NPM_CONFIG_USERCONFIG", "npm_config_userconfig",
         "PIP_CONFIG_FILE", "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "UV_INDEX", "UV_DEFAULT_INDEX", "UV_INDEX_URL",
-        "UV_EXTRA_INDEX_URL",
+        "UV_EXTRA_INDEX_URL", "MAVEN_OPTS", "MAVEN_ARGS", "GRADLE_USER_HOME", "GRADLE_RO_DEP_CACHE",
     ):  # fmt: skip
         monkeypatch.delenv(name, raising=False)

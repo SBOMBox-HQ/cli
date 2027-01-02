@@ -125,3 +125,19 @@ def test_a_swift_package_is_looked_up_only_if_its_owner_is_known_to_be_public(
     assert bool(sbom.components[0].licenses) is looked_up
     assert details.withheld == ({} if looked_up else {"github.com": 1})
     assert sbom.components[0].supplier.name == package.split("/")[1]  # read from the address, asking no one
+
+
+def test_a_swift_package_is_written_as_its_address_is(tmp_path: Path) -> None:
+    pin = {"identity": "sparkle", "location": "https://github.com/sparkle-project/Sparkle.git", "state": {"version": "2.3.0"}}
+    (tmp_path / "Package.resolved").write_text(json.dumps({"version": 2, "pins": [pin]}))
+    sbom = _sbom("pkg:swift/github.com/sparkle-project/sparkle@2.3.0")
+    complete_sbom(sbom, tmp_path, ["swift"])
+    assert [c.purl for c in sbom.components] == ["pkg:swift/github.com/sparkle-project/Sparkle@2.3.0"]
+
+
+def test_an_orb_of_circleci_is_not_the_program_it_installs(tmp_path: Path) -> None:
+    (tmp_path / ".circleci").mkdir()
+    (tmp_path / ".circleci" / "config.yml").write_text("version: 2.1\norbs:\n  node: circleci/node@6.1.0\n")
+    sbom = _sbom("pkg:npm/x@1.0.0")
+    complete_sbom(sbom, tmp_path, ["npm"])
+    assert [c.cpe for c in sbom.components if "circleci" in (c.purl or "")] == [None]

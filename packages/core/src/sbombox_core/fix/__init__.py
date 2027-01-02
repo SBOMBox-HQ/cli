@@ -90,7 +90,7 @@ def _fix_add_timestamp(sbom: Sbom) -> tuple[Sbom, int]:
 def _fix_normalize_licenses(sbom: Sbom) -> tuple[Sbom, int]:
     """Canonicalise license expressions to SPDX form."""
     affected = 0
-    for component in sbom.components:
+    for component in sbom.walk_components():
         changed = False
         for lc in component.licenses:
             if lc.expression:
@@ -115,7 +115,7 @@ def _fix_fill_purls(sbom: Sbom) -> tuple[Sbom, int]:
     can be inferred.  Does NOT overwrite existing purls.
     """
     affected = 0
-    for component in sbom.components:
+    for component in sbom.walk_components():
         if component.purl:
             continue
         if not component.name:

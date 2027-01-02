@@ -51,7 +51,7 @@ def score(
     profile: str = "default",
     weights: dict[str, float] | None = None,
 ) -> ScoreResult:
-    """Score *sbom* and return a :class:`ScoreResult`.
+    """Score *sbom* and return a :class:`ScoreResult`, which is not graded if there are no components.
 
     Args:
         sbom: The parsed SBOM to score.
@@ -59,6 +59,14 @@ def score(
         weights: Optional override for category weights.  Missing categories
             fall back to :data:`DEFAULT_WEIGHTS`.
     """
+    from sbombox_core import __version__
+
+    sbom = sbom.flat()
+    if not sbom.components:  # shares of nothing: neither a bad SBOM nor a good one
+        return ScoreResult(
+            grade=Grade.NONE, graded=False, states_no_dependencies=sbom.has_no_dependencies,
+            run_id=str(_uuid7()), timestamp=datetime.now(UTC), core_version=__version__, profile=profile,
+        )  # fmt: skip
     effective_weights = {**DEFAULT_WEIGHTS, **(weights or {})}
 
     categories: list[ScoreCategory] = [
@@ -78,8 +86,6 @@ def score(
     total_weight = sum(c.weight for c in categories) or 1.0
     weighted_sum = sum(c.score * c.weight for c in categories)
     total = round(weighted_sum / total_weight, 2)
-
-    from sbombox_core import __version__
 
     return ScoreResult(
         total=total,

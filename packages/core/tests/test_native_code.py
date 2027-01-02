@@ -217,7 +217,7 @@ def test_a_project_without_a_lockfile_is_no_longer_refused(tmp_path: Path, monke
     _write(tmp_path, {"CMakeLists.txt": CMAKE})
     assert generate_with_report(tmp_path).ecosystems == ["c/c++"]
     _write(tmp_path, {"CMakeLists.txt": "project(x)"})
-    with pytest.raises(RuntimeError, match="No packages found"):
+    with pytest.raises(RuntimeError, match="Cannot tell what"):
         generate_with_report(tmp_path)
 
 

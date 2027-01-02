@@ -16,6 +16,7 @@ from sbombox_core.util.hashes import normalize_algorithm
 __all__ = [
     "Contact",
     "ExternalReference",
+    "ExternalDocument",
     "Hash",
     "HashAlgorithm",
     "License",
@@ -164,6 +165,15 @@ class License(BaseModel):
         return value
 
 
+class ExternalDocument(BaseModel):
+    """Another SPDX document that defines a licence: what ``DocumentRef-x`` stands for."""
+
+    uri: str
+    #: Its digest, which SPDX 2.3 requires and SPDX 3 does not have.
+    algorithm: str | None = None
+    digest: str | None = None
+
+
 class LicenseChoice(BaseModel):
     """A license declaration: a structured :class:`License` *or* an expression.
 
@@ -176,6 +186,12 @@ class LicenseChoice(BaseModel):
     expression: str | None = None
     #: ``declared`` (its authors say so) or ``concluded`` (found by analysis), of an expression.
     acknowledgement: str | None = None
+    #: What the document it came from says about each ``LicenseRef`` in it. They mean nothing
+    #: outside that document, so they go where the licence goes. No part of the licence itself:
+    #: left out of dumps and comparisons.
+    references: dict[str, License] = Field(default_factory=dict, exclude=True, repr=False)
+    #: Likewise, which document each ``DocumentRef`` in it stands for.
+    documents: dict[str, ExternalDocument] = Field(default_factory=dict, exclude=True, repr=False)
 
     @model_validator(mode="before")
     @classmethod
